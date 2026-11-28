@@ -113,19 +113,19 @@ See the [AI Dorking](#ai-dorking) section and the
 
 ### Image Geolocation Helper
 
-- New `POST /api/geolocate-image` endpoint and **📍 Геосинт по фото** button.
+- New `POST /api/geolocate-image` endpoint and **📍 Image geolocation** button.
 - Extracts EXIF/GPS, camera/date, and Tesseract OCR text; optionally uses
   geolens for structured EXIF hints.
-- Never guesses a location and shows the warning: “Это помощник. Точное место
-  определяет человек. Тени требуют ручного измерения.”
+- Never guesses a location and shows the warning: “This is a helper. A human
+  determines the exact location. Shadows require manual measurement.”
 - See [Geolocate an image](#geolocate-an-image).
 
 ### Batch auto-detection
 
 - CLI `--batch FILE` no longer requires `--type`; each line is detected as
   email/username/domain and cleaned.
-- New `POST /api/investigate-batch` and **📄 Пакетный поиск** in the Web UI.
-- Per-line output: `[1/5] value -> Определено как: email`; unknown lines are
+- New `POST /api/investigate-batch` and **📄 Batch search** in the Web UI.
+- Per-line output: `[1/5] value -> Detected as: email`; unknown lines are
   skipped with a warning.
 
 ### Browser extension
@@ -228,7 +228,7 @@ python setup.py
 ```
 
 Run the interactive installer from the project root. On first launch it asks
-**«Выберите язык / Choose language (ru/en)»**; pass `--lang ru` / `--lang en`
+**“Choose language (ru/en)”**; pass `--lang ru` / `--lang en`
 or set `OSINT_LANG` to skip the prompt. Commands themselves stay in English.
 
 The installer detects the operating system (Debian/Ubuntu, Arch, macOS, or
@@ -249,7 +249,7 @@ Windows) and offers:
 Every command is printed before execution:
 
 ```text
-Выполняю: sudo apt install -y pipx
+Running: sudo apt install -y pipx
 ```
 
 The installer checks whether a binary is already present with `shutil.which`
@@ -333,12 +333,12 @@ to disable clearing.
    `--dorks` flag); it requires AI mode.
 4. Click **Investigate**.
 5. Review the summary, entities, connections, filtering results, and graph.
-   Flagged profiles show a red **⚠️ Возможен фейк** badge.
-6. Use **🖼️ Поиск по картинке** next to the value field to upload an avatar or
+   Flagged profiles show a red **⚠️ Possible fake** badge.
+6. Use **🖼️ Image search** next to the value field to upload an avatar or
    screenshot; the modal shows upload progress and URL result cards.
-   **📍 Геосинт по фото** opens the EXIF/OCR/geolens helper with an explicit
+   **📍 Image geolocation** opens the EXIF/OCR/geolens helper with an explicit
    warning: a human determines the exact location.
-   **📄 Пакетный поиск** opens a file upload; each line is detected and
+   **📄 Batch search** opens a file upload; each line is detected and
    processed separately.
 7. Click a graph card to open a small panel with:
    - description and source URL;
@@ -392,9 +392,9 @@ python main.py --batch targets.txt --type email
 detection for every line:
 
 ```text
-[1/3] alice -> Определено как: username
-[2/3] user@example.com -> Определено как: email
-[3/3] example.com -> Определено как: domain
+[1/3] alice -> Detected as: username
+[2/3] user@example.com -> Detected as: email
+[3/3] example.com -> Detected as: domain
 ```
 
 After the report, Skyfall offers recursive pivoting:
@@ -427,7 +427,7 @@ Raw Mode skips `filter_sites()` and `analyze_filtered()`. It returns:
 
 - `filtered.kept` — every collected site;
 - `filtered.dropped` — empty;
-- `analysis.summary` — `"Режим без AI (Raw Mode)"`;
+- `analysis.summary` — `"Raw Mode (no AI)"`;
 - deterministic `entities`, `connections`, and `tree`, so the graph still works.
 
 Enable it:
@@ -478,7 +478,7 @@ The verdict is deterministic and does not call an external service. It combines:
 
 `confidence` is an integer `0..100`; `is_fake` is `true` at `confidence >= 70`
 (`FAKE_CONFIDENCE_THRESHOLD`). The CLI prints a red
-`⚠️ Возможен фейк` badge, the web UI renders a red plaque next to the profile,
+`⚠️ Possible fake` badge, the web UI renders a red plaque next to the profile,
 and the JSON report contains:
 
 ```json
@@ -490,7 +490,7 @@ and the JSON report contains:
       "authenticity": {
         "is_fake": true,
         "confidence": 79,
-        "reasons": ["CAI=15.6: ...", "Нет постов, но 4000 подписок ..."],
+        "reasons": ["CAI=15.6: ...", "No posts, but 4000 followings ..."],
         "source": "detector"
       },
       "authenticity_score": 79,
@@ -657,7 +657,7 @@ date/machine/OS when available). Leaks are added to observations with a
 `[LEAK]` prefix:
 
 ```text
-[LEAK] DESKTOP-ABC (2024) — обнаружено в утечке/стелере Hudson Rock
+[LEAK] DESKTOP-ABC (2024) — found in Hudson Rock leak/stealer logs
 ```
 
 The check is passive and runs even in `fast`/`passive` profiles when
@@ -1056,11 +1056,11 @@ if available, and optionally invokes geolens for structured EXIF hints. It does
   },
   "shadow_analysis": {
     "available": false,
-    "reason": "Анализ теней недоступен",
+    "reason": "Shadow analysis unavailable",
     "manual_measurement_required": true
   },
   "ocr_text": "Harbor sign 42",
-  "disclaimer": "Это помощник. Точное место определяет человек. Тени требуют ручного измерения."
+  "disclaimer": "This is a helper. A human determines the exact location. Shadows require manual measurement."
 }
 ```
 
