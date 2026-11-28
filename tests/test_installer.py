@@ -61,7 +61,7 @@ class TestMenuAndCommands(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertTrue(run.called)
         self.assertTrue(any(
-            "Выполняю" in str(call.args[0]) for call in printed.call_args_list
+            "Running" in str(call.args[0]) for call in printed.call_args_list
         ))
 
     def test_missing_command_is_handled(self):
@@ -74,6 +74,60 @@ class TestMenuAndCommands(unittest.TestCase):
     def test_find_binary_uses_which(self):
         with mock.patch.object(setup.shutil, "which", return_value="/usr/bin/x"):
             self.assertEqual(setup.find_binary("x"), "/usr/bin/x")
+
+
+
+
+class TestLocalization(unittest.TestCase):
+    def setUp(self):
+        self._old_lang = setup.LANG
+        self.addCleanup(setattr, setup, "LANG", self._old_lang)
+
+    def test_explicit_lang_skips_prompt(self):
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            selected = setup.select_language(["--lang", "ru"])
+        self.assertEqual(selected, "ru")
+        self.assertEqual(setup.LANG, "ru")
+
+    def test_osint_lang_skips_prompt(self):
+        with mock.patch.dict(setup.os.environ, {"OSINT_LANG": "en"}), \
+             mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            selected = setup.select_language([])
+        self.assertEqual(selected, "en")
+
+    def test_interactive_prompt(self):
+        with mock.patch.object(setup, "_system_language", return_value="ru"), \
+             mock.patch("builtins.input", return_value="en") as ask:
+            selected = setup.select_language([])
+        self.assertEqual(selected, "en")
+        self.assertIn("Choose language", ask.call_args.args[0])
+
+    def test_invalid_then_valid_language(self):
+        with mock.patch.object(setup, "_system_language", return_value="en"), \
+             mock.patch("builtins.input", side_effect=["xx", "ru"]), \
+             mock.patch("builtins.print"):
+            selected = setup.select_language([])
+        self.assertEqual(selected, "ru")
+
+    def test_command_text_stays_english(self):
+        setup.LANG = "ru"
+        rendered = setup.t("run.command", command="sudo apt install -y pipx")
+        self.assertIn("Выполняю:", rendered)
+        self.assertIn("sudo apt install -y pipx", rendered)
+
+    def test_all_static_translation_keys_exist(self):
+        import re
+        source = (ROOT / "setup.py").read_text(encoding="utf-8")
+        keys = set(re.findall(r'(?<![A-Za-z_])t\("([^"]+)"', source))
+        self.assertTrue(keys)
+        for key in keys:
+            self.assertIn(key, setup.MESSAGES["en"], key)
+            self.assertIn(key, setup.MESSAGES["ru"], key)
+
+    def test_dynamic_menu_keys_exist(self):
+        for index in range(1, 6):
+            self.assertIn(f"menu.{index}", setup.MESSAGES["en"])
+            self.assertIn(f"menu.{index}", setup.MESSAGES["ru"])
 
 
 class TestInstallerHelpers(unittest.TestCase):

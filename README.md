@@ -227,8 +227,12 @@ flowchart LR
 python setup.py
 ```
 
-Run the interactive installer from the project root. It detects the operating
-system (Debian/Ubuntu, Arch, macOS, or Windows) and offers:
+Run the interactive installer from the project root. On first launch it asks
+**«Выберите язык / Choose language (ru/en)»**; pass `--lang ru` / `--lang en`
+or set `OSINT_LANG` to skip the prompt. Commands themselves stay in English.
+
+The installer detects the operating system (Debian/Ubuntu, Arch, macOS, or
+Windows) and offers:
 
 1. **Python dependencies** — always selected; creates/uses `venv` and installs
    `requirements.txt`.
@@ -1158,8 +1162,8 @@ Tests do not access the network or run external tools: `subprocess` and
 - leakcheck: Hudson Rock response parsing, year/service extraction, rate limits,
   `[LEAK]` observations, and profile tool gating;
 - scan profiles: fast/deep/passive tool selection and API propagation;
-- installer: OS detection, menu parsing, visible command execution, and the
-  final fallback report;
+- installer: OS detection, menu parsing, visible command execution, RU/EN
+  language selection, and the final fallback report;
 - normalisation and empty-result protection;
 - recursive pivot, `depth`, and `parent_report`;
 - live investigations: nodes, edges, notes, second-search import, positions,
