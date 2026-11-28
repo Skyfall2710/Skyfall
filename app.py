@@ -6,6 +6,8 @@
 #        GET  /                — HTML page (form)
 #        GET  /api/health      — check that everything works
 #        POST /api/investigate — start a search
+#        POST /api/reverse-image — reverse image search for an uploaded image
+#        POST /api/geolocate-image — EXIF/OCR/geolens geolocation helper
 #        GET  /api/logs       — the latest log file (plain text)
 #        GET  /api/investigations… — "live" investigations (graph, nodes, edges)
 #        GET  /pages/…         — saved HTML analysis pages
@@ -15,10 +17,14 @@
 # Run: python3 app.py
 
 import datetime
+import mimetypes
 import os
+import shutil
+import tempfile
 import time
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -35,6 +41,8 @@ from main import (
     raw_filtered,
     raw_analysis,
     save_report,
+    finalize_authenticity,
+    run_dork_stage,
 )
 import config
 from api_models import (
@@ -52,11 +60,19 @@ from api_models import (
     ImportReportRequest,
     SavePageRequest,
     LLMSettingsUpdate,
+    ReverseImageResponse,
+    GeolocateImageResponse,
+    BatchInvestigateResponse,
+    BatchItemResult,
 )
 
 import investigations
 import requests
 import i18n
+from tools.image_search import last_error as image_search_last_error
+from tools.image_search import reverse_image_search
+from tools.image_geoloc import analyze_image_geo
+from utils.type_detector import clean_value, normalize_input
 import web_i18n
 from logger import get_logger, latest_log_file
 
@@ -241,12 +257,21 @@ async def investigate(req: InvestigateRequest):
     """
     value = req.value.strip()
     input_type = req.input_type
+    scan_profile = config.resolve_scan_profile(req.scan_profile)
     use_ai = bool(req.use_ai and config.USE_AI)
+    use_dorks = bool(req.use_dorks and use_ai and config.DORKS_ENABLED)
+    if req.use_dorks and not use_dorks:
+        logger.info(
+            "AI Dorking запрошен, но пропущен: use_ai=%s, DORKS_ENABLED=%s",
+            use_ai, config.DORKS_ENABLED,
+        )
     started = time.perf_counter()
 
     logger.info(
-        "API расследование: type=%s value=%s use_ai=%s provider=%s model=%s",
-        input_type, value, use_ai, config.LLM_PROVIDER, config.active_model(),
+        "API расследование: type=%s value=%s use_ai=%s use_dorks=%s "
+        "profile=%s provider=%s model=%s",
+        input_type, value, use_ai, use_dorks, scan_profile,
+        config.LLM_PROVIDER, config.active_model(),
     )
 
     if not value:
@@ -256,12 +281,15 @@ async def investigate(req: InvestigateRequest):
     # --- 1. Data collection ---
     try:
         logger.info("Сбор данных: type=%s value=%s", input_type, value)
+        collector_kwargs = (
+            {} if scan_profile == config.SCAN_PROFILE else {"scan_profile": scan_profile}
+        )
         if input_type == "username":
-            data = collect_by_username(value)
+            data = collect_by_username(value, **collector_kwargs)
         elif input_type == "email":
-            data = collect_by_email(value)
+            data = collect_by_email(value, **collector_kwargs)
         elif input_type == "domain":
-            data = collect_by_domain(value)
+            data = collect_by_domain(value, **collector_kwargs)
         else:
             raise HTTPException(status_code=400, detail="Неверный тип входа")
     except HTTPException:
@@ -285,6 +313,19 @@ async def investigate(req: InvestigateRequest):
         len(normalized.get("observations") or []),
     )
 
+    # --- 2.0. AI Dorking (after collection, before filtering/analysis) ---
+    dork_payload = None
+    if use_dorks:
+        try:
+            dork_payload = run_dork_stage(input_type, value, normalized, data)
+        except Exception as exc:
+            logger.error("AI Dorking failed: %s", exc, exc_info=True)
+            dork_payload = {
+                "queries": [],
+                "results": [],
+                "error": f"AI Dorking: {exc}",
+            }
+
     # --- 2.1. Protection against an empty result ---
     if not has_usable_data(normalized):
         logger.warning("Нет пригодных данных для %s", value)
@@ -299,6 +340,7 @@ async def investigate(req: InvestigateRequest):
             error=i18n.t("error.no_data", value=value),
             ai_used=False,
             mode="no_data",
+            scan_profile=scan_profile,
             llm_provider=config.LLM_PROVIDER,
             llm_model=config.active_model(),
         )
@@ -379,6 +421,20 @@ async def investigate(req: InvestigateRequest):
     if fallback_reason:
         analysis.setdefault("notice", fallback_reason)
 
+    if dork_payload is not None:
+        analysis["dorks"] = dork_payload
+    analysis.setdefault("scan_profile", scan_profile)
+    analysis["rule_correlations"] = normalized.get("correlations") or []
+    analysis["leaks"] = normalized.get("leaks") or []
+    data["scan_profile"] = scan_profile
+    data["correlations"] = normalized.get("correlations") or []
+    data["leaks"] = normalized.get("leaks") or []
+
+    # --- 4.1. Fake Profile Detection (CAI + graph-theoretic pruning) ---
+    # Deterministic scores are attached to every kept profile; if the LLM
+    # returned per-profile verdicts, they are merged into the same field.
+    finalize_authenticity(analysis, filtered)
+
     # --- 5. Saving ---
     try:
         path = save_report(value, data, filtered, analysis)
@@ -404,9 +460,372 @@ async def investigate(req: InvestigateRequest):
         report_path=path,
         ai_used=ai_used,
         mode=mode,
+        scan_profile=scan_profile,
         llm_provider=config.LLM_PROVIDER,
         llm_model=config.active_model(),
     )
+
+
+# ============================================================
+# BATCH INVESTIGATION
+# ============================================================
+
+_BATCH_TYPES = {"auto", "username", "email", "domain"}
+
+
+def _decode_batch(data: bytes) -> str:
+    for encoding in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("Не удалось прочитать файл как текст")
+
+
+@app.post("/api/investigate-batch", response_model=BatchInvestigateResponse)
+async def investigate_batch(
+    file: UploadFile = File(...),
+    input_type: str = Form("auto"),
+    language: str = Form("ru"),
+    use_ai: bool = Form(True),
+    use_dorks: bool = Form(False),
+    scan_profile: str = Form(""),
+):
+    """
+    Processes a text file line by line.
+
+    `input_type=auto` (or an empty value) detects the type of every line with
+    `utils.type_detector`. A concrete type can still be forced for the whole
+    file. Unknown lines are skipped and reported individually.
+    """
+    requested_type = (
+        input_type if isinstance(input_type, str) else "auto"
+    ).strip().lower()
+    if requested_type not in _BATCH_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="input_type должен быть auto, username, email или domain",
+        )
+    requested_profile = (
+        scan_profile if isinstance(scan_profile, str) else ""
+    ).strip().lower()
+    if requested_profile and requested_profile not in config.SCAN_PROFILES:
+        raise HTTPException(
+            status_code=400,
+            detail="scan_profile должен быть fast, deep или passive",
+        )
+
+    max_bytes = int(config.BATCH_MAX_BYTES)
+    try:
+        data = await file.read(max_bytes + 1)
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+
+    if len(data) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Файл слишком большой. Лимит: "
+                f"{max_bytes // 1024} КБ"
+            ),
+        )
+
+    try:
+        text = _decode_batch(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    lines = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line and not line.startswith("#"):
+            lines.append(line)
+
+    max_lines = max(0, int(config.BATCH_MAX_LINES))
+    if max_lines and len(lines) > max_lines:
+        lines = lines[:max_lines]
+
+    total = len(lines)
+    response = BatchInvestigateResponse(total=total)
+    if not lines:
+        return response
+
+    request_language = language if language in {"ru", "en"} else "ru"
+    detected_label = (
+        "Detected as" if request_language == "en" else "Определено как"
+    )
+
+    for index, line in enumerate(lines, start=1):
+        if requested_type == "auto":
+            detected_type, value = normalize_input(line)
+        else:
+            detected_type = requested_type
+            value = clean_value(line, requested_type)
+
+        message = (
+            f"[{index}/{total}] {line} -> {detected_label}: {detected_type}"
+        )
+        logger.info("Batch: %s", message)
+
+        if detected_type not in {"username", "email", "domain"} or not value:
+            response.skipped += 1
+            response.results.append(BatchItemResult(
+                index=index,
+                input=line,
+                input_type="unknown",
+                value="",
+                status="unknown",
+                message=message,
+                error="Тип не определён",
+            ))
+            continue
+
+        try:
+            item = await investigate(InvestigateRequest(
+                input_type=detected_type,
+                value=value,
+                language=request_language,
+                use_ai=bool(use_ai),
+                use_dorks=bool(use_dorks),
+                scan_profile=requested_profile or None,
+            ))
+            result_dict = item.model_dump()
+            if item.error and item.mode == "no_data":
+                response.skipped += 1
+                status = "skipped"
+            elif item.error:
+                response.errors += 1
+                status = "error"
+            else:
+                response.processed += 1
+                status = "ok"
+            response.results.append(BatchItemResult(
+                index=index,
+                input=line,
+                input_type=detected_type,
+                value=value,
+                status=status,
+                message=message,
+                result=result_dict,
+                error=item.error,
+            ))
+        except HTTPException as exc:
+            response.errors += 1
+            response.results.append(BatchItemResult(
+                index=index,
+                input=line,
+                input_type=detected_type,
+                value=value,
+                status="error",
+                message=message,
+                error=str(exc.detail),
+            ))
+        except Exception as exc:
+            response.errors += 1
+            logger.error("Batch: ошибка для %s: %s", value, exc, exc_info=True)
+            response.results.append(BatchItemResult(
+                index=index,
+                input=line,
+                input_type=detected_type,
+                value=value,
+                status="error",
+                message=message,
+                error=str(exc),
+            ))
+
+    response.ok = response.errors == 0
+    return response
+
+
+# ============================================================
+# REVERSE IMAGE SEARCH
+# ============================================================
+
+_ALLOWED_IMAGE_SUFFIXES = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+}
+_FORBIDDEN_IMAGE_TYPES = {"image/svg+xml", "image/svg"}
+
+
+def _reverse_image_and_error(image_path: str):
+    """Runs the blocking search and reads its thread-local error together."""
+    urls = reverse_image_search(image_path)
+    return urls, image_search_last_error()
+
+
+async def _save_uploaded_image(file: UploadFile, prefix: str):
+    """Validates an uploaded image, stores it in a temp dir, and returns it."""
+    filename = os.path.basename(file.filename or "image")[:255]
+    suffix = os.path.splitext(filename)[1].lower()
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+
+    if content_type in _FORBIDDEN_IMAGE_TYPES:
+        raise HTTPException(status_code=400, detail="SVG не поддерживается")
+    if suffix not in _ALLOWED_IMAGE_SUFFIXES and not content_type.startswith("image/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Поддерживаются только изображения: JPG, PNG, WEBP, GIF, BMP, TIFF",
+        )
+    if suffix not in _ALLOWED_IMAGE_SUFFIXES:
+        suffix = mimetypes.guess_extension(content_type) or ".img"
+        if suffix not in _ALLOWED_IMAGE_SUFFIXES:
+            raise HTTPException(
+                status_code=400,
+                detail="Не удалось определить формат изображения",
+            )
+
+    tmp_dir = tempfile.mkdtemp(prefix=prefix)
+    tmp_path = os.path.join(tmp_dir, "upload" + suffix)
+    total = 0
+    try:
+        with open(tmp_path, "wb") as handle:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > int(config.IMAGE_SEARCH_MAX_BYTES):
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "Файл слишком большой. Лимит: "
+                            f"{config.IMAGE_SEARCH_MAX_BYTES // (1024 * 1024)} МБ"
+                        ),
+                    )
+                handle.write(chunk)
+        if total <= 0:
+            raise HTTPException(status_code=400, detail="Загруженный файл пуст")
+        return tmp_dir, tmp_path, filename, total
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+@app.post("/api/reverse-image", response_model=ReverseImageResponse)
+async def reverse_image(file: UploadFile = File(...)):
+    """
+    Uploads an image to a temporary folder and runs a reverse image search.
+
+    The temporary file is removed in `finally`, regardless of the outcome.
+    A non-empty result is returned both as a list of URLs and as graph-style
+    connections with `type="image_match"`.
+    """
+    if not config.IMAGE_SEARCH_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail="Обратный поиск изображений отключён (IMAGE_SEARCH_ENABLED=0)",
+        )
+
+    tmp_dir = None
+    try:
+        tmp_dir, tmp_path, filename, total = await _save_uploaded_image(
+            file, "skyfall_image_"
+        )
+        urls, error = await run_in_threadpool(_reverse_image_and_error, tmp_path)
+
+        connections = [
+            {
+                "type": "image_match",
+                "entity_a": filename,
+                "entity_b": url,
+                "confidence": "medium",
+                "evidence": url,
+                "reasoning": _web_msg(
+                    "Изображение найдено в результатах обратного поиска",
+                    "The image was found in reverse-image search results",
+                ),
+            }
+            for url in urls
+        ]
+
+        logger.info(
+            "Reverse image: file=%s size=%s provider=%s urls=%s error=%s",
+            filename, total, config.IMAGE_SEARCH_PROVIDER, len(urls), error,
+        )
+        return ReverseImageResponse(
+            ok=error is None,
+            image=filename,
+            provider=config.IMAGE_SEARCH_PROVIDER,
+            count=len(urls),
+            urls=urls,
+            connections=connections,
+            error=error,
+        )
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@app.post("/api/geolocate-image", response_model=GeolocateImageResponse)
+async def geolocate_image(file: UploadFile = File(...)):
+    """
+    Runs the Image Geolocation Helper (EXIF, OCR, optional geolens).
+
+    This endpoint returns factual metadata for a human analyst; it does not
+    guess a location from the image and does not call an LLM.
+    """
+    tmp_dir = None
+    try:
+        tmp_dir, tmp_path, filename, total = await _save_uploaded_image(
+            file, "skyfall_geo_"
+        )
+        try:
+            result = await run_in_threadpool(analyze_image_geo, tmp_path)
+        except Exception as exc:
+            logger.error("Image geoloc failed: %s", exc, exc_info=True)
+            result = {
+                "exif": {"available": False, "reason": str(exc), "gps": None},
+                "shadow_analysis": {
+                    "available": False,
+                    "tool": "geolens",
+                    "shadow_estimated": False,
+                    "manual_measurement_required": True,
+                    "reason": "Анализ теней недоступен",
+                },
+                "ocr_text": "",
+                "ocr": {"available": False, "text": "", "reason": str(exc)},
+                "disclaimer": (
+                    "Это помощник. Точное место определяет человек. "
+                    "Тени требуют ручного измерения."
+                ),
+                "warnings": [str(exc)],
+                "error": str(exc),
+            }
+
+        logger.info(
+            "Image geoloc: file=%s size=%s exif=%s gps=%s shadow=%s ocr_chars=%s",
+            filename, total,
+            bool(result.get("exif", {}).get("available")),
+            bool(result.get("exif", {}).get("gps")),
+            bool(result.get("shadow_analysis", {}).get("available")),
+            len(result.get("ocr_text") or ""),
+        )
+        return GeolocateImageResponse(
+            ok=not bool(result.get("error")),
+            image=filename,
+            exif=result.get("exif") or {},
+            shadow_analysis=result.get("shadow_analysis") or {},
+            ocr_text=str(result.get("ocr_text") or ""),
+            ocr=result.get("ocr") or {},
+            disclaimer=str(result.get("disclaimer") or ""),
+            warnings=list(result.get("warnings") or []),
+            note=str(result.get("note") or ""),
+            error=result.get("error"),
+        )
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ============================================================

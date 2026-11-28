@@ -1,0 +1,56 @@
+version: 1
+
+rules:
+  - id: github-twitter
+    description: "Профили на GitHub и Twitter"
+    when:
+      all:
+        - field: site
+          operator: equals
+          value: github.com
+        - field: site
+          operator: equals
+          value: twitter.com
+    then:
+      confidence: medium
+      reason: "Кросс-платформенный след разработчика: GitHub и Twitter."
+
+  - id: pastebin-github
+    description: "GitHub и Pastebin"
+    when:
+      all:
+        - field: site
+          operator: equals
+          value: github.com
+        - field: site
+          operator: equals
+          value: pastebin.com
+    then:
+      confidence: medium
+      reason: "Возможные публикации кода/фрагментов на Pastebin рядом с GitHub."
+
+  - id: email-and-github
+    description: "Email и GitHub в одном наборе"
+    when:
+      all:
+        - field: email
+          operator: exists
+        - field: site
+          operator: equals
+          value: github.com
+    then:
+      confidence: low
+      reason: "Email найден вместе с профилем GitHub; проверить принадлежность."
+
+  - id: domain-with-ip
+    description: "Домен и IP-адреса"
+    when:
+      all:
+        - field: input_type
+          operator: equals
+          value: domain
+        - field: ip
+          operator: exists
+    then:
+      confidence: low
+      reason: "Для домена найдены IP-адреса инфраструктуры."

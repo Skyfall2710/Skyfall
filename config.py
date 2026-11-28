@@ -29,6 +29,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 # ---------- Operating mode ----------
 # USE_AI=False — Raw Mode: no filtering or analysis via the LLM.
 USE_AI = _env_bool("OSINT_USE_AI", True)
@@ -46,6 +53,7 @@ OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 4096)
 OLLAMA_NUM_PREDICT = _env_int("OLLAMA_NUM_PREDICT", 1200)
 OLLAMA_FILTER_NUM_PREDICT = _env_int("OLLAMA_FILTER_NUM_PREDICT", 200)
 OLLAMA_ANALYZE_NUM_PREDICT = _env_int("OLLAMA_ANALYZE_NUM_PREDICT", 450)
+OLLAMA_DORK_NUM_PREDICT = _env_int("OLLAMA_DORK_NUM_PREDICT", 400)
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "15m")
 
 # Timeouts (seconds). Better to return raw data than to wait 10+ minutes.
@@ -86,6 +94,108 @@ MAX_FILTER_SITES = _env_int("OSINT_MAX_FILTER_SITES", 20)
 MAX_ANALYZE_SITES = _env_int("OSINT_MAX_ANALYZE_SITES", 15)
 MAX_OBSERVATIONS = _env_int("OSINT_MAX_OBSERVATIONS", 15)
 
+# ---------- WhatsMyName (username enumeration) ----------
+WMN_ENABLED = _env_bool("WMN_ENABLED", True)
+WMN_DATA_URL = os.environ.get(
+    "WMN_DATA_URL",
+    "https://raw.githubusercontent.com/WebBreacher/WhatsMyName/main/wmn-data.json",
+)
+WMN_TIMEOUT = _env_int("WMN_TIMEOUT", 8)
+WMN_MAX_WORKERS = _env_int("WMN_MAX_WORKERS", 24)
+# 0 means "all sites from wmn-data.json". Set a positive value to cap a run.
+WMN_MAX_SITES = _env_int("WMN_MAX_SITES", 0)
+WMN_SKIP_PROTECTED = _env_bool("WMN_SKIP_PROTECTED", False)
+
+# ---------- EmailRep (email reputation) ----------
+EMAILREP_ENABLED = _env_bool("EMAILREP_ENABLED", True)
+EMAILREP_URL = os.environ.get("EMAILREP_URL", "https://emailrep.io").rstrip("/")
+EMAILREP_API_KEY = os.environ.get("EMAILREP_API_KEY", "").strip()
+EMAILREP_TIMEOUT = _env_int("EMAILREP_TIMEOUT", 15)
+
+# ---------- Batch mode ----------
+BATCH_MAX_LINES = _env_int("BATCH_MAX_LINES", 0)
+BATCH_MAX_BYTES = _env_int("BATCH_MAX_BYTES", 1024 * 1024)
+
+# ---------- Scan profiles ----------
+SCAN_PROFILES = ("fast", "deep", "passive")
+SCAN_PROFILE = os.environ.get("SCAN_PROFILE", "deep").strip().lower()
+if SCAN_PROFILE not in SCAN_PROFILES:
+    SCAN_PROFILE = "deep"
+
+
+def resolve_scan_profile(value: str = None) -> str:
+    """Normalizes a profile name, falling back to the configured default."""
+    profile = str(value or SCAN_PROFILE).strip().lower()
+    return profile if profile in SCAN_PROFILES else SCAN_PROFILE
+
+
+# ---------- Correlation rules ----------
+CORRELATION_ENABLED = _env_bool("CORRELATION_ENABLED", True)
+
+# ---------- Leak check (Hudson Rock) ----------
+LEAKCHECK_ENABLED = _env_bool("LEAKCHECK_ENABLED", True)
+HUDSONROCK_EMAIL_URL = os.environ.get(
+    "HUDSONROCK_EMAIL_URL",
+    "https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email",
+)
+LEAKCHECK_TIMEOUT = _env_int("LEAKCHECK_TIMEOUT", 20)
+
+# ---------- Image geolocation helper ----------
+TESSERACT_BIN = os.environ.get("TESSERACT_BIN", "tesseract")
+TESSERACT_LANG = os.environ.get("TESSERACT_LANG", "eng")
+TESSERACT_TIMEOUT = _env_int("TESSERACT_TIMEOUT", 30)
+TESSERACT_MAX_CHARS = _env_int("TESSERACT_MAX_CHARS", 20000)
+GEOLENS_BIN = os.environ.get("GEOLENS_BIN", "geolens")
+GEOLENS_TIMEOUT = _env_int("GEOLENS_TIMEOUT", 60)
+
+# ---------- Proxy rotation ----------
+# Disabled by default: free proxies are unreliable and may inspect traffic.
+USE_PROXY = False
+USE_PROXY = _env_bool("USE_PROXY", USE_PROXY)
+
+# User-supplied proxies (in addition to the free lists). Accepted formats:
+# http://host:port, socks5://host:port, user:pass@host:port.
+PROXY_LIST = []
+_env_proxy_list = [
+    item.strip()
+    for item in os.environ.get("PROXY_LIST", "").replace(";", ",").split(",")
+    if item.strip()
+]
+if _env_proxy_list:
+    PROXY_LIST.extend(_env_proxy_list)
+PROXY_TEST_URL = os.environ.get("PROXY_TEST_URL", "http://httpbin.org/ip")
+PROXY_TEST_TIMEOUT = _env_int("PROXY_TEST_TIMEOUT", 5)
+PROXY_FETCH_TIMEOUT = _env_int("PROXY_FETCH_TIMEOUT", 15)
+PROXY_MAX_CANDIDATES = _env_int("PROXY_MAX_CANDIDATES", 30)
+PROXY_TEST_WORKERS = _env_int("PROXY_TEST_WORKERS", 10)
+PROXY_CACHE_TTL = _env_int("PROXY_CACHE_TTL", 300)
+PROXY_LIST_TTL = _env_int("PROXY_LIST_TTL", 600)
+PROXY_MAX_FREE = _env_int("PROXY_MAX_FREE", 1000)
+
+# ---------- AI Dorking ----------
+DORKS_ENABLED = _env_bool("DORKS_ENABLED", True)
+DORK_MAX_RESULTS = _env_int("DORK_MAX_RESULTS", 10)
+DORK_RESULTS_PER_QUERY = _env_int("DORK_RESULTS_PER_QUERY", 5)
+DORK_SEARCH_DELAY = _env_float("DORK_SEARCH_DELAY", 1.2)
+
+# ---------- Reverse image search ----------
+IMAGE_SEARCH_ENABLED = _env_bool("IMAGE_SEARCH_ENABLED", True)
+# auto = Yandex first, then Google Lens fallback; yandex | google.
+IMAGE_SEARCH_PROVIDER = os.environ.get("IMAGE_SEARCH_PROVIDER", "auto").strip().lower()
+if IMAGE_SEARCH_PROVIDER not in {"auto", "yandex", "google"}:
+    IMAGE_SEARCH_PROVIDER = "auto"
+IMAGE_SEARCH_TIMEOUT = _env_int("IMAGE_SEARCH_TIMEOUT", 45)
+IMAGE_SEARCH_MAX_RESULTS = _env_int("IMAGE_SEARCH_MAX_RESULTS", 25)
+IMAGE_SEARCH_MAX_BYTES = _env_int("IMAGE_SEARCH_MAX_BYTES", 10 * 1024 * 1024)
+YANDEX_IMAGE_SEARCH_URL = os.environ.get(
+    "YANDEX_IMAGE_SEARCH_URL",
+    "https://yandex.com/images/search",
+)
+GOOGLE_LENS_UPLOAD_URL = os.environ.get(
+    "GOOGLE_LENS_UPLOAD_URL",
+    "https://lens.google.com/v3/upload?hl=en",
+)
+
 # ---------- Paths ----------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.environ.get(
@@ -93,6 +203,18 @@ OUTPUT_DIR = os.environ.get(
     os.path.join(BASE_DIR, "output"),
 )
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# Cache for the WhatsMyName dataset. output/ is excluded from git, so the
+# downloaded JSON does not pollute the repository. A user-supplied file can
+# be pointed to with WMN_DATA_PATH.
+WMN_DATA_PATH = os.environ.get(
+    "WMN_DATA_PATH",
+    os.path.join(OUTPUT_DIR, "wmn-data.json"),
+)
+CORRELATION_RULES_DIR = os.environ.get(
+    "CORRELATION_RULES_DIR",
+    os.path.join(BASE_DIR, "rules"),
+)
 
 
 # ============================================================
@@ -394,6 +516,25 @@ def build_analyze_prompt(input_type: str) -> str:
 ШАГ 4. Противоречия важнее согласованности.
 ШАГ 5. Честность о незнании: мало данных — пиши в "uncertainties".
 
+====================================================
+ОЦЕНКА АУТЕНТИЧНОСТИ ПРОФИЛЯ (Fake Profile Detection / CAI)
+====================================================
+Оцени, является ли профиль искусственно сконструированным (фейком). Ищи: несоответствие возраста аккаунта и количества подписчиков, шаблонные bio, отсутствие истории постов при большом количестве подписок.
+
+Методология:
+• Content Asymmetry Index (CAI): сравни объём контента (posts) с аудиторией
+  (followers). Много подписчиков при нуле постов — высокий CAI; много постов
+  при нулевой аудитории — контент-ферма.
+• Graph-theoretic pruning: если в data есть связи/подписки, оцени, не
+  распадается ли аудитория на изолированные листья (однонаправленные связи).
+• Дополнительные сигналы: пустое/шаблонное bio, отсутствие аватарки,
+  «молодой аккаунт + большой рост», массфолловинг.
+
+Для каждого профиля, по которому есть данные, верни оценку:
+  "authenticity": {"is_fake": true|false, "confidence": 0-100, "reasons": ["..."]}
+Не оценивай профиль, если данных нет. Не выдумывай цифры: используй только
+значения из data.
+
 ЖЁСТКИЕ ЗАПРЕТЫ:
 - НЕ выдумывай сущности.
 - НЕ выдумывай связи.
@@ -449,6 +590,9 @@ Diablinda — fallback-инструмент: он может вернуть ни
   "connections": [
     {"entity_a": "...", "entity_b": "...", "confidence": "high|medium|low", "evidence": "...", "reasoning": "..."}
   ],
+  "profiles": [
+    {"site": "...", "url": "...", "authenticity": {"is_fake": false, "confidence": 0, "reasons": ["..."]}}
+  ],
   "contradictions": [],
   "uncertainties": [],
   "tree": {"root": "...", "children": [...]}
@@ -458,6 +602,67 @@ Diablinda — fallback-инструмент: он может вернуть ни
 ВАЖНО: твой ответ — ТОЛЬКО JSON.
 """
     return base
+
+
+def build_dork_prompt(username: str = None, email: str = None,
+                      domain: str = None) -> str:
+    """
+    Builds the AI Dorking prompt for the given target.
+
+    Only the provided target is used; the model is asked for 5-10 advanced
+    Google Dorks in a strict JSON envelope.
+    """
+    targets = []
+    if username:
+        targets.append(f"- username: {json.dumps(str(username)[:200], ensure_ascii=False)}")
+    if email:
+        targets.append(f"- email: {json.dumps(str(email)[:254], ensure_ascii=False)}")
+    if domain:
+        targets.append(f"- domain: {json.dumps(str(domain)[:253], ensure_ascii=False)}")
+    target_block = "\n".join(targets) or "- цель не указана"
+
+    return f"""Ты — OSINT-аналитик, специализирующийся на Google Dorking.
+Твоя задача — сгенерировать 5–10 продвинутых поисковых запросов (Google Dorks)
+для поиска публично доступных следов указанной цели.
+
+ЦЕЛЬ:
+{target_block}
+
+ОБЯЗАТЕЛЬНЫЕ ОПЕРАТОРЫ (используй разные):
+- site: (ограничение доменом);
+- intitle: / allintitle:;
+- inurl: / allinurl:;
+- intext: / allintext:;
+- filetype: (pdf, docx, xlsx, txt, sql, log, env и т.п.);
+- точные фразы в кавычках;
+- OR и исключения через -.
+
+ЧТО ИСКАТЬ:
+- упоминания ника/email/домена на pastebin, форумах, GitHub/GitLab, Stack Overflow;
+- открытые директории (intitle:"index of");
+- резюме, документы, конфиги, логи, дампы, утёкшие базы;
+- профили в соцсетях и упоминания на сайтах;
+- поддомены и служебные страницы;
+- упоминания email в документах и коде.
+
+ЖЁСТКИЕ ПРАВИЛА:
+- Только публичные страницы и легальный OSINT.
+- НЕ генерируй запросы для обхода авторизации, взлома, доступа к приватным
+  данным или скачивания вредоносного ПО.
+- Не добавляй никаких пояснений, markdown и текста вокруг JSON.
+- Все dorks должны быть разными и сразу готовыми к отправке в поисковик.
+- Используй ТОЛЬКО указанную цель; не выдумывай дополнительные персональные
+  данные (адреса, телефоны, ФИО).
+
+ПРИМЕРЫ ФОРМАТА (не копируй дословно):
+site:pastebin.com "username"
+intitle:"index of" "email"
+site:github.com "username" filetype:env
+site:linkedin.com "domain"
+
+ФОРМАТ ОТВЕТА (строго JSON):
+{{"dorks": ["site:pastebin.com username", "intitle:index of domain"]}}
+"""
 
 
 # ============================================================
@@ -498,6 +703,15 @@ def _build_analyze_compact_prompt_en(input_type: str) -> str:
     return f"""You are an OSINT analyst. The data has already been filtered.
 {type_hint}
 
+FAKE PROFILE ASSESSMENT (CAI / Fake Profile Detection):
+Decide whether each profile is artificially constructed (fake). Look for:
+account age vs. follower count mismatch, template-like bio, no posting
+history combined with a large number of following.
+For every profile that has enough data (at most the 5 most suspicious) return:
+  "profiles": [{{"site": "...", "authenticity": {{"is_fake": true|false,
+  "confidence": 0-100, "reasons": ["1-2 short points"]}}}}]
+If a profile has no usable fields, omit it from profiles.
+
 HARD RULES:
 - Do not invent entities or connections. Use only DATA.
 - Be concise: summary 1-2 sentences, thinking at most 1 sentence (optional).
@@ -511,6 +725,9 @@ RESPONSE FORMAT (strict JSON, no markdown):
   "summary": "1-2 sentences",
   "connections": [
     {{"entity_a": "...", "entity_b": "...", "confidence": "high|medium|low", "evidence": "...", "reasoning": "..."}}
+  ],
+  "profiles": [
+    {{"site": "...", "authenticity": {{"is_fake": false, "confidence": 0, "reasons": ["..."]}}}}
   ],
   "contradictions": [],
   "uncertainties": []
@@ -568,6 +785,13 @@ def build_analyze_compact_prompt(input_type: str, lang: str = "ru") -> str:
     return f"""Ты — OSINT-аналитик. Данные уже отфильтрованы.
 {type_hint}
 
+ОЦЕНКА ФЕЙКОВ (CAI / Fake Profile Detection):
+Оцени, является ли профиль искусственно сконструированным (фейком). Ищи: несоответствие возраста аккаунта и количества подписчиков, шаблонные bio, отсутствие истории постов при большом количестве подписок.
+Для каждого профиля с данными (максимум 5 самых подозрительных) верни:
+  "profiles": [{{"site": "...", "authenticity": {{"is_fake": true|false,
+  "confidence": 0-100, "reasons": ["1-2 коротких пункта"]}}}}]
+Если данных для оценки нет — не включай профиль в profiles.
+
 ЖЁСТКИЕ ПРАВИЛА:
 - Не выдумывай сущности и связи. Используй только DATA.
 - Пиши кратко: summary 1–2 предложения, thinking — максимум 1 предложение (можно пропустить).
@@ -581,6 +805,9 @@ def build_analyze_compact_prompt(input_type: str, lang: str = "ru") -> str:
   "summary": "1–2 предложения",
   "connections": [
     {{"entity_a": "...", "entity_b": "...", "confidence": "high|medium|low", "evidence": "...", "reasoning": "..."}}
+  ],
+  "profiles": [
+    {{"site": "...", "authenticity": {{"is_fake": false, "confidence": 0, "reasons": ["..."]}}}}
   ],
   "contradictions": [],
   "uncertainties": []

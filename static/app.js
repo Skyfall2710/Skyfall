@@ -34,6 +34,7 @@ const tf = window.tf || ((text, vars) => {
 
 const form          = document.getElementById('investigate-form');
 const valueInput    = document.getElementById('value');
+const scanProfile   = document.getElementById('scanProfile');
 const valueLabel    = document.getElementById('valueLabel');
 const valueHint     = document.getElementById('valueHint');
 const submitBtn     = document.getElementById('submit-btn');
@@ -166,6 +167,62 @@ const llmBaseField   = document.getElementById('llmBaseField');
 const llmBaseUrl     = document.getElementById('llmBaseUrl');
 const llmStatus      = document.getElementById('llmStatus');
 const llmTestBtn     = document.getElementById('llmTestBtn');
+
+// Reverse image search
+const openImageSearchBtn = document.getElementById('openImageSearchBtn');
+const imageModal         = document.getElementById('imageModal');
+const imageForm          = document.getElementById('imageForm');
+const imageDrop          = document.getElementById('imageDrop');
+const imageFileInput     = document.getElementById('imageFile');
+const imageFileName      = document.getElementById('imageFileName');
+const imagePreviewWrap   = document.getElementById('imagePreviewWrap');
+const imagePreview       = document.getElementById('imagePreview');
+const imagePreviewMeta   = document.getElementById('imagePreviewMeta');
+const imageProgressWrap  = document.getElementById('imageProgressWrap');
+const imageProgressBar   = document.getElementById('imageProgressBar');
+const imageProgressText  = document.getElementById('imageProgressText');
+const imageError         = document.getElementById('imageError');
+const imageSubmitBtn     = document.getElementById('imageSubmitBtn');
+const imageResults       = document.getElementById('imageResults');
+const imageResultsCount  = document.getElementById('imageResultsCount');
+const imageResultsGrid   = document.getElementById('imageResultsGrid');
+
+// Image geolocation helper
+const openGeoBtn        = document.getElementById('openGeoBtn');
+const geoModal          = document.getElementById('geoModal');
+const geoForm           = document.getElementById('geoForm');
+const geoDrop           = document.getElementById('geoDrop');
+const geoFileInput      = document.getElementById('geoFile');
+const geoFileName       = document.getElementById('geoFileName');
+const geoPreviewWrap    = document.getElementById('geoPreviewWrap');
+const geoPreview        = document.getElementById('geoPreview');
+const geoPreviewMeta    = document.getElementById('geoPreviewMeta');
+const geoProgressWrap   = document.getElementById('geoProgressWrap');
+const geoProgressBar    = document.getElementById('geoProgressBar');
+const geoProgressText   = document.getElementById('geoProgressText');
+const geoError          = document.getElementById('geoError');
+const geoSubmitBtn      = document.getElementById('geoSubmitBtn');
+const geoResults        = document.getElementById('geoResults');
+const geoExif           = document.getElementById('geoExif');
+const geoShadow         = document.getElementById('geoShadow');
+const geoOcr            = document.getElementById('geoOcr');
+
+// Batch investigation
+const openBatchBtn      = document.getElementById('openBatchBtn');
+const batchModal        = document.getElementById('batchModal');
+const batchForm         = document.getElementById('batchForm');
+const batchFileInput    = document.getElementById('batchFile');
+const batchFileName     = document.getElementById('batchFileName');
+const batchType         = document.getElementById('batchType');
+const batchProfile      = document.getElementById('batchProfile');
+const batchProgressWrap = document.getElementById('batchProgressWrap');
+const batchProgressBar  = document.getElementById('batchProgressBar');
+const batchProgressText = document.getElementById('batchProgressText');
+const batchError        = document.getElementById('batchError');
+const batchSubmitBtn    = document.getElementById('batchSubmitBtn');
+const batchResults      = document.getElementById('batchResults');
+const batchSummary      = document.getElementById('batchSummary');
+const batchItems        = document.getElementById('batchItems');
 
 // Notification
 const toastEl   = document.getElementById('toast');
@@ -577,6 +634,73 @@ function renderSiteData(siteEl, data) {
   }
 }
 
+// ============================================================
+// FAKE PROFILE DETECTION (CAI)
+// ============================================================
+
+/**
+ * Reads the authenticity verdict attached by the backend.
+ *
+ * Backend shape:
+ *   item.authenticity      { is_fake, confidence, reasons, source }
+ *   item.authenticity_score 0..100
+ *   item.is_fake            bool
+ *
+ * A profile is flagged when is_fake is true or confidence > 70.
+ */
+function profileAuthenticity(item) {
+  if (!item || typeof item !== 'object') return null;
+
+  const auth = (item.authenticity && typeof item.authenticity === 'object')
+    ? item.authenticity
+    : {};
+
+  let confidence = item.authenticity_score;
+  if (confidence === null || confidence === undefined) {
+    confidence = auth.confidence;
+  }
+  const numeric = Number(confidence);
+  const hasConfidence = Number.isFinite(numeric);
+  const rounded = hasConfidence
+    ? Math.max(0, Math.min(100, Math.round(numeric)))
+    : null;
+
+  let reasons = auth.reasons;
+  if (!Array.isArray(reasons)) reasons = item.reasons;
+  reasons = Array.isArray(reasons)
+    ? reasons.map((reason) => String(reason)).filter(Boolean)
+    : [];
+
+  const isFake = item.is_fake === true || auth.is_fake === true;
+  return {
+    isFake,
+    confidence: rounded,
+    reasons,
+    flagged: isFake || (hasConfidence && numeric > 70),
+  };
+}
+
+function renderAuthenticityBadge(head, auth) {
+  const badge = el('span', 'site__fake', '⚠️ ' + tr('Возможен фейк'));
+  if (auth.confidence != null) {
+    badge.textContent += ' · ' + auth.confidence + '%';
+  }
+  if (auth.reasons.length) {
+    badge.title = auth.reasons.join('\n');
+  }
+  head.appendChild(badge);
+  return badge;
+}
+
+function renderAuthenticityReasons(li, auth) {
+  if (!auth || !auth.flagged || !auth.reasons.length) return;
+  const box = el('div', 'site__auth');
+  for (const reason of auth.reasons.slice(0, 3)) {
+    box.appendChild(el('div', 'site__auth-reason', '• ' + truncate(reason, 220)));
+  }
+  li.appendChild(box);
+}
+
 function renderKeptSite(item) {
   const li = el('li', 'site');
 
@@ -588,6 +712,11 @@ function renderKeptSite(item) {
     const badge = el('span', 'site__weight', w);
     badge.dataset.weight = w;
     head.appendChild(badge);
+  }
+
+  const auth = profileAuthenticity(item);
+  if (auth && auth.flagged) {
+    renderAuthenticityBadge(head, auth);
   }
 
   li.appendChild(head);
@@ -605,6 +734,7 @@ function renderKeptSite(item) {
   }
 
   renderSiteData(li, item.data);
+  renderAuthenticityReasons(li, auth);
 
   return li;
 }
@@ -672,6 +802,714 @@ function renderRaw(rawData) {
     rawText.textContent = JSON.stringify(rawData, null, 2);
   } catch {
     rawText.textContent = String(rawData);
+  }
+}
+
+// ============================================================
+// REVERSE IMAGE SEARCH
+// ============================================================
+
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+let imagePreviewObjectUrl = null;
+let imageSearchBusy = false;
+
+function setImageError(message) {
+  const text = String(message || '').trim();
+  imageError.textContent = text;
+  imageError.classList.toggle('hidden', !text);
+}
+
+function revokeImagePreview() {
+  if (imagePreviewObjectUrl) {
+    URL.revokeObjectURL(imagePreviewObjectUrl);
+    imagePreviewObjectUrl = null;
+  }
+}
+
+function formatBytes(bytes) {
+  const size = Number(bytes) || 0;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function resetImageModal() {
+  imageForm.reset();
+  imageFileName.textContent = tr('Выберите изображение');
+  imagePreviewWrap.classList.add('hidden');
+  imagePreview.removeAttribute('src');
+  imagePreviewMeta.textContent = '';
+  revokeImagePreview();
+  imageProgressWrap.classList.add('hidden');
+  imageProgressBar.style.width = '0%';
+  imageProgressBar.classList.remove('is-indeterminate');
+  imageResults.classList.add('hidden');
+  imageResultsGrid.replaceChildren();
+  imageResultsCount.textContent = '';
+  setImageError('');
+  imageSubmitBtn.disabled = true;
+  imageSearchBusy = false;
+}
+
+function openImageModal() {
+  resetImageModal();
+  imageModal.classList.remove('hidden');
+  setTimeout(() => imageFileInput.focus(), 0);
+}
+
+function closeImageModal() {
+  imageModal.classList.add('hidden');
+  resetImageModal();
+}
+
+function showImageProgress(percent, message, indeterminate = false) {
+  imageProgressWrap.classList.remove('hidden');
+  imageProgressBar.classList.toggle('is-indeterminate', Boolean(indeterminate));
+  imageProgressBar.style.width = `${indeterminate ? 35 : clamp(Number(percent) || 0, 0, 100)}%`;
+  imageProgressText.textContent = String(message || '');
+}
+
+function updateImageSelection(file) {
+  setImageError('');
+  imageResults.classList.add('hidden');
+  imageResultsGrid.replaceChildren();
+  imageResultsCount.textContent = '';
+  imageProgressWrap.classList.add('hidden');
+
+  if (!file) {
+    imageFileName.textContent = tr('Выберите изображение');
+    imagePreviewWrap.classList.add('hidden');
+    imagePreview.removeAttribute('src');
+    imagePreviewMeta.textContent = '';
+    revokeImagePreview();
+    imageSubmitBtn.disabled = true;
+    return;
+  }
+
+  const type = String(file.type || '').toLowerCase();
+  const looksLikeImage = type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i.test(file.name || '');
+  if (!looksLikeImage || type === 'image/svg+xml') {
+    setImageError(tr('Выберите файл изображения (JPG, PNG, WEBP, GIF, BMP, TIFF).'));
+    imageFileInput.value = '';
+    imageSubmitBtn.disabled = true;
+    return;
+  }
+  if (file.size > IMAGE_MAX_BYTES) {
+    setImageError(tf('Файл слишком большой. Лимит: {limit}.', { limit: '10 МБ' }));
+    imageFileInput.value = '';
+    imageSubmitBtn.disabled = true;
+    return;
+  }
+
+  imageFileName.textContent = file.name || tr('Выберите изображение');
+  imagePreviewMeta.textContent = `${formatBytes(file.size)}${type ? ' · ' + type : ''}`;
+  revokeImagePreview();
+  imagePreviewObjectUrl = URL.createObjectURL(file);
+  imagePreview.src = imagePreviewObjectUrl;
+  imagePreviewWrap.classList.remove('hidden');
+  imageSubmitBtn.disabled = false;
+}
+
+function uploadReverseImage(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/reverse-image');
+    xhr.responseType = 'json';
+
+    xhr.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable && typeof onProgress === 'function') {
+        onProgress((event.loaded / Math.max(1, event.total)) * 100);
+      }
+    });
+
+    xhr.onload = () => {
+      let data = xhr.response;
+      if (!data) {
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+        return;
+      }
+      let detail = `HTTP ${xhr.status}`;
+      if (data && data.detail) {
+        detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      }
+      reject(new Error(detail));
+    };
+
+    xhr.onerror = () => reject(new Error(tr('Сетевая ошибка при загрузке изображения')));
+    xhr.ontimeout = () => reject(new Error(tr('Превышено время ожидания поиска')));
+
+    const body = new FormData();
+    body.append('file', file);
+    xhr.send(body);
+  });
+}
+
+function renderImageResults(data) {
+  const urls = Array.isArray(data && data.urls) ? data.urls : [];
+  const connections = Array.isArray(data && data.connections) ? data.connections : [];
+  const provider = data && data.provider ? String(data.provider) : '';
+
+  imageResults.classList.remove('hidden');
+  const bits = [tf('{count} совпадений', { count: urls.length })];
+  if (connections.length) bits.push(tf('{count} связей image_match', { count: connections.length }));
+  if (provider) bits.push(provider);
+  imageResultsCount.textContent = bits.join(' · ');
+  imageResultsGrid.replaceChildren();
+
+  if (!urls.length) {
+    imageResultsGrid.appendChild(el(
+      'div',
+      'image-results__empty',
+      tr('Ничего не найдено. Попробуйте другое изображение.'),
+    ));
+    return;
+  }
+
+  urls.forEach((url, index) => {
+    const href = safeHref(url);
+    const card = el(href ? 'a' : 'div', 'image-card');
+    if (href) {
+      card.href = href;
+      card.target = '_blank';
+      card.rel = 'noopener noreferrer';
+    }
+
+    const top = el('div', 'image-card__top');
+    top.appendChild(el('span', 'image-card__num', `#${index + 1}`));
+    top.appendChild(el('span', 'image-card__type', 'image_match'));
+    card.appendChild(top);
+
+    let host = '';
+    try {
+      host = new URL(url).hostname.replace(/^www\./i, '');
+    } catch {
+      host = '';
+    }
+    card.appendChild(el('div', 'image-card__host', host || tr('Ссылка')));
+    card.appendChild(el('div', 'image-card__url', truncate(url, 240)));
+    imageResultsGrid.appendChild(card);
+  });
+}
+
+async function submitImageForm(event) {
+  event.preventDefault();
+  if (imageSearchBusy) return;
+
+  const file = imageFileInput.files && imageFileInput.files[0];
+  if (!file) {
+    setImageError(tr('Выберите файл изображения.'));
+    return;
+  }
+
+  imageSearchBusy = true;
+  imageSubmitBtn.disabled = true;
+  setImageError('');
+  imageResults.classList.add('hidden');
+  showImageProgress(2, tr('Загружаем изображение…'));
+
+  try {
+    const data = await uploadReverseImage(file, (percent) => {
+      showImageProgress(Math.max(2, percent * 0.9), tr('Загружаем изображение…'));
+    });
+
+    showImageProgress(100, tr('Ищем совпадения…'), true);
+    renderImageResults(data);
+
+    if (data && data.error) {
+      setImageError(tf('Не удалось выполнить обратный поиск: {error}', { error: data.error }));
+    } else if (data && Number(data.count) > 0) {
+      showToast(tf('Найдено совпадений: {count}', { count: data.count }));
+    }
+  } catch (err) {
+    setImageError(tf('Не удалось выполнить обратный поиск: {error}', { error: err.message }));
+  } finally {
+    imageSearchBusy = false;
+    imageSubmitBtn.disabled = false;
+    setTimeout(() => {
+      if (!imageModal.classList.contains('hidden')) {
+        imageProgressWrap.classList.add('hidden');
+      }
+    }, 700);
+  }
+}
+
+function acceptDroppedImage(file) {
+  if (!file) return;
+  try {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    imageFileInput.files = transfer.files;
+  } catch {
+    // Some older browsers do not allow assigning FileList; the user can
+    // still pick the file through the native input.
+    return;
+  }
+  updateImageSelection(file);
+}
+
+// ============================================================
+// IMAGE GEOLOCATION HELPER
+// ============================================================
+
+let geoPreviewObjectUrl = null;
+let geoBusy = false;
+
+function setGeoError(message) {
+  const text = String(message || '').trim();
+  geoError.textContent = text;
+  geoError.classList.toggle('hidden', !text);
+}
+
+function revokeGeoPreview() {
+  if (geoPreviewObjectUrl) {
+    URL.revokeObjectURL(geoPreviewObjectUrl);
+    geoPreviewObjectUrl = null;
+  }
+}
+
+function resetGeoModal() {
+  geoForm.reset();
+  geoFileName.textContent = tr('Выберите изображение');
+  geoPreviewWrap.classList.add('hidden');
+  geoPreview.removeAttribute('src');
+  geoPreviewMeta.textContent = '';
+  revokeGeoPreview();
+  geoProgressWrap.classList.add('hidden');
+  geoProgressBar.style.width = '0%';
+  geoProgressBar.classList.remove('is-indeterminate');
+  geoResults.classList.add('hidden');
+  geoExif.replaceChildren();
+  geoShadow.replaceChildren();
+  geoOcr.textContent = '';
+  setGeoError('');
+  geoSubmitBtn.disabled = true;
+  geoBusy = false;
+}
+
+function openGeoModal() {
+  resetGeoModal();
+  geoModal.classList.remove('hidden');
+  setTimeout(() => geoFileInput.focus(), 0);
+}
+
+function closeGeoModal() {
+  geoModal.classList.add('hidden');
+  resetGeoModal();
+}
+
+function showGeoProgress(percent, message, indeterminate = false) {
+  geoProgressWrap.classList.remove('hidden');
+  geoProgressBar.classList.toggle('is-indeterminate', Boolean(indeterminate));
+  geoProgressBar.style.width = `${indeterminate ? 35 : clamp(Number(percent) || 0, 0, 100)}%`;
+  geoProgressText.textContent = String(message || '');
+}
+
+function updateGeoSelection(file) {
+  setGeoError('');
+  geoResults.classList.add('hidden');
+  geoProgressWrap.classList.add('hidden');
+
+  if (!file) {
+    geoFileName.textContent = tr('Выберите изображение');
+    geoPreviewWrap.classList.add('hidden');
+    geoPreview.removeAttribute('src');
+    geoPreviewMeta.textContent = '';
+    revokeGeoPreview();
+    geoSubmitBtn.disabled = true;
+    return;
+  }
+
+  const type = String(file.type || '').toLowerCase();
+  const looksLikeImage = type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i.test(file.name || '');
+  if (!looksLikeImage || type === 'image/svg+xml') {
+    setGeoError(tr('Выберите файл изображения (JPG, PNG, WEBP, GIF, BMP, TIFF).'));
+    geoFileInput.value = '';
+    geoSubmitBtn.disabled = true;
+    return;
+  }
+  if (file.size > IMAGE_MAX_BYTES) {
+    setGeoError(tf('Файл слишком большой. Лимит: {limit}.', { limit: '10 МБ' }));
+    geoFileInput.value = '';
+    geoSubmitBtn.disabled = true;
+    return;
+  }
+
+  geoFileName.textContent = file.name || tr('Выберите изображение');
+  geoPreviewMeta.textContent = `${formatBytes(file.size)}${type ? ' · ' + type : ''}`;
+  revokeGeoPreview();
+  geoPreviewObjectUrl = URL.createObjectURL(file);
+  geoPreview.src = geoPreviewObjectUrl;
+  geoPreviewWrap.classList.remove('hidden');
+  geoSubmitBtn.disabled = false;
+}
+
+function uploadGeoImage(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/geolocate-image');
+    xhr.responseType = 'json';
+
+    xhr.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable && typeof onProgress === 'function') {
+        onProgress((event.loaded / Math.max(1, event.total)) * 100);
+      }
+    });
+
+    xhr.onload = () => {
+      let data = xhr.response;
+      if (!data) {
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+        return;
+      }
+      let detail = `HTTP ${xhr.status}`;
+      if (data && data.detail) {
+        detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      }
+      reject(new Error(detail));
+    };
+
+    xhr.onerror = () => reject(new Error(tr('Сетевая ошибка при загрузке изображения')));
+    xhr.ontimeout = () => reject(new Error(tr('Превышено время ожидания анализа')));
+
+    const body = new FormData();
+    body.append('file', file);
+    xhr.send(body);
+  });
+}
+
+function geoRow(label, value) {
+  const row = el('div', 'geo-row');
+  row.appendChild(el('span', 'geo-row__label', tr(label)));
+  if (value instanceof Node) {
+    row.appendChild(value);
+  } else {
+    row.appendChild(el('span', 'geo-row__value', String(value)));
+  }
+  return row;
+}
+
+function renderGeoResults(data) {
+  const exif = (data && data.exif) || {};
+  const shadow = (data && data.shadow_analysis) || {};
+  const ocr = (data && data.ocr) || {};
+
+  geoResults.classList.remove('hidden');
+  geoExif.replaceChildren();
+  geoShadow.replaceChildren();
+  geoOcr.textContent = '';
+
+  if (!exif.available) {
+    geoExif.appendChild(el('p', 'geo-muted', exif.reason || tr('EXIF не найден')));
+  } else {
+    if (exif.gps && exif.gps.lat != null && exif.gps.lon != null) {
+      const wrap = el('div', 'geo-gps');
+      wrap.appendChild(document.createTextNode(`${exif.gps.lat}, ${exif.gps.lon}`));
+      const mapLink = el('a', 'geo-map-link', tr('Открыть карту'));
+      const href = safeHref(exif.gps.map_url || '');
+      if (href) {
+        mapLink.href = href;
+        mapLink.target = '_blank';
+        mapLink.rel = 'noopener noreferrer';
+        wrap.appendChild(mapLink);
+      }
+      geoExif.appendChild(geoRow('GPS', wrap));
+      if (exif.gps.altitude != null) {
+        geoExif.appendChild(geoRow('Высота', `${exif.gps.altitude} m`));
+      }
+    } else {
+      geoExif.appendChild(geoRow('GPS', tr('GPS не найден')));
+    }
+    if (exif.datetime) geoExif.appendChild(geoRow('Дата', exif.datetime));
+    const camera = [exif.make, exif.model].filter(Boolean).join(' ');
+    if (camera) geoExif.appendChild(geoRow('Камера', camera));
+    if (exif.lens) geoExif.appendChild(geoRow('Объектив', exif.lens));
+    if (exif.software) geoExif.appendChild(geoRow('ПО', exif.software));
+  }
+
+  const shadowReason = shadow.reason || (
+    shadow.available ? tr('Тени требуют ручного измерения') : tr('Анализ теней недоступен')
+  );
+  geoShadow.appendChild(el(
+    'p',
+    shadow.available ? 'geo-status geo-status--ok' : 'geo-status geo-status--warn',
+    shadowReason,
+  ));
+  if (shadow.hint) {
+    geoShadow.appendChild(el('p', 'geo-muted', shadow.hint));
+  }
+  if (shadow.data) {
+    const details = el('details', 'geo-details');
+    details.appendChild(el('summary', null, tr('Данные geolens')));
+    details.appendChild(el('pre', 'geo-pre', truncate(JSON.stringify(shadow.data, null, 2), 4000)));
+    geoShadow.appendChild(details);
+  }
+
+  if (ocr.available) {
+    geoOcr.textContent = String(data.ocr_text || ocr.text || tr('Текст не найден'));
+  } else {
+    geoOcr.textContent = String(ocr.reason || tr('OCR недоступен'));
+  }
+
+  if (data && data.error) {
+    setGeoError(tf('Не удалось выполнить геосинт: {error}', { error: data.error }));
+  }
+}
+
+async function submitGeoForm(event) {
+  event.preventDefault();
+  if (geoBusy) return;
+
+  const file = geoFileInput.files && geoFileInput.files[0];
+  if (!file) {
+    setGeoError(tr('Выберите файл изображения.'));
+    return;
+  }
+
+  geoBusy = true;
+  geoSubmitBtn.disabled = true;
+  setGeoError('');
+  geoResults.classList.add('hidden');
+  showGeoProgress(2, tr('Загружаем изображение…'));
+
+  try {
+    const data = await uploadGeoImage(file, (percent) => {
+      showGeoProgress(Math.max(2, percent * 0.9), tr('Загружаем изображение…'));
+    });
+    showGeoProgress(100, tr('Анализируем изображение…'), true);
+    renderGeoResults(data);
+  } catch (err) {
+    setGeoError(tf('Не удалось выполнить геосинт: {error}', { error: err.message }));
+  } finally {
+    geoBusy = false;
+    geoSubmitBtn.disabled = false;
+    setTimeout(() => {
+      if (!geoModal.classList.contains('hidden')) {
+        geoProgressWrap.classList.add('hidden');
+      }
+    }, 700);
+  }
+}
+
+function acceptDroppedGeo(file) {
+  if (!file) return;
+  try {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    geoFileInput.files = transfer.files;
+  } catch {
+    return;
+  }
+  updateGeoSelection(file);
+}
+
+// ============================================================
+// BATCH INVESTIGATION
+// ============================================================
+
+const BATCH_MAX_BYTES = 1024 * 1024;
+let batchBusy = false;
+
+function setBatchError(message) {
+  const text = String(message || '').trim();
+  batchError.textContent = text;
+  batchError.classList.toggle('hidden', !text);
+}
+
+function resetBatchModal() {
+  batchForm.reset();
+  batchType.value = 'auto';
+  if (batchProfile) batchProfile.value = 'deep';
+  batchFileName.textContent = tr('По одному значению на строку; строки с # игнорируются.');
+  batchProgressWrap.classList.add('hidden');
+  batchProgressBar.style.width = '0%';
+  batchProgressBar.classList.remove('is-indeterminate');
+  batchResults.classList.add('hidden');
+  batchItems.replaceChildren();
+  batchSummary.textContent = '';
+  setBatchError('');
+  batchSubmitBtn.disabled = true;
+  batchBusy = false;
+}
+
+function openBatchModal() {
+  resetBatchModal();
+  batchModal.classList.remove('hidden');
+  setTimeout(() => batchFileInput.focus(), 0);
+}
+
+function closeBatchModal() {
+  batchModal.classList.add('hidden');
+  resetBatchModal();
+}
+
+function showBatchProgress(percent, message, indeterminate = false) {
+  batchProgressWrap.classList.remove('hidden');
+  batchProgressBar.classList.toggle('is-indeterminate', Boolean(indeterminate));
+  batchProgressBar.style.width = `${indeterminate ? 35 : clamp(Number(percent) || 0, 0, 100)}%`;
+  batchProgressText.textContent = String(message || '');
+}
+
+function updateBatchSelection(file) {
+  setBatchError('');
+  batchResults.classList.add('hidden');
+  batchProgressWrap.classList.add('hidden');
+
+  if (!file) {
+    batchFileName.textContent = tr('По одному значению на строку; строки с # игнорируются.');
+    batchSubmitBtn.disabled = true;
+    return;
+  }
+  if (file.size > BATCH_MAX_BYTES) {
+    setBatchError(tf('Файл слишком большой. Лимит: {limit}.', { limit: '1 МБ' }));
+    batchFileInput.value = '';
+    batchSubmitBtn.disabled = true;
+    return;
+  }
+  batchFileName.textContent = `${file.name} · ${formatBytes(file.size)}`;
+  batchSubmitBtn.disabled = false;
+}
+
+function uploadBatch(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/investigate-batch');
+    xhr.responseType = 'json';
+
+    xhr.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable && typeof onProgress === 'function') {
+        onProgress((event.loaded / Math.max(1, event.total)) * 100);
+      }
+    });
+
+    xhr.onload = () => {
+      let data = xhr.response;
+      if (!data) {
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+        return;
+      }
+      let detail = `HTTP ${xhr.status}`;
+      if (data && data.detail) {
+        detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      }
+      reject(new Error(detail));
+    };
+
+    xhr.onerror = () => reject(new Error(tr('Сетевая ошибка при загрузке файла')));
+    xhr.ontimeout = () => reject(new Error(tr('Превышено время ожидания обработки')));
+
+    const body = new FormData();
+    body.append('file', file);
+    body.append('input_type', batchType.value || 'auto');
+    body.append('language', window.__LANG__ === 'en' ? 'en' : 'ru');
+    body.append('use_ai', rawModeCheckbox && rawModeCheckbox.checked ? 'false' : 'true');
+    body.append('use_dorks', 'false');
+    body.append('scan_profile', batchProfile ? batchProfile.value : 'deep');
+    xhr.send(body);
+  });
+}
+
+function renderBatchResults(data) {
+  const results = Array.isArray(data && data.results) ? data.results : [];
+  batchResults.classList.remove('hidden');
+  batchSummary.textContent = tf(
+    '{processed} обработано · {skipped} пропущено · {errors} ошибок',
+    {
+      processed: Number(data.processed) || 0,
+      skipped: Number(data.skipped) || 0,
+      errors: Number(data.errors) || 0,
+    },
+  );
+  batchItems.replaceChildren();
+
+  if (!results.length) {
+    batchItems.appendChild(el('p', 'geo-muted', tr('Нет строк для обработки.')));
+    return;
+  }
+
+  for (const item of results) {
+    const status = String(item.status || 'unknown');
+    const card = el('div', `batch-item batch-item--${status}`);
+    const head = el('div', 'batch-item__head');
+    head.appendChild(el('span', 'batch-item__index', `#${item.index}`));
+    head.appendChild(el('span', 'batch-item__type', String(item.input_type || 'unknown')));
+    head.appendChild(el('span', 'batch-item__status', status));
+    card.appendChild(head);
+    card.appendChild(el('div', 'batch-item__message', String(item.message || '')));
+
+    if (item.value) {
+      card.appendChild(el('div', 'batch-item__value', String(item.value)));
+    }
+
+    const result = item.result && typeof item.result === 'object' ? item.result : null;
+    const analysis = result && result.analysis && typeof result.analysis === 'object'
+      ? result.analysis
+      : null;
+    if (analysis && analysis.summary) {
+      card.appendChild(el('div', 'batch-item__summary', truncate(analysis.summary, 500)));
+    }
+    if (result && result.report_path) {
+      card.appendChild(el('div', 'batch-item__report', String(result.report_path)));
+    }
+    if (item.error) {
+      card.appendChild(el('div', 'batch-item__error', String(item.error)));
+    }
+    batchItems.appendChild(card);
+  }
+}
+
+async function submitBatchForm(event) {
+  event.preventDefault();
+  if (batchBusy) return;
+
+  const file = batchFileInput.files && batchFileInput.files[0];
+  if (!file) {
+    setBatchError(tr('Выберите файл со списком.'));
+    return;
+  }
+
+  batchBusy = true;
+  batchSubmitBtn.disabled = true;
+  setBatchError('');
+  batchResults.classList.add('hidden');
+  showBatchProgress(2, tr('Загружаем файл…'));
+
+  try {
+    const data = await uploadBatch(file, (percent) => {
+      showBatchProgress(Math.max(2, percent * 0.9), tr('Загружаем файл…'));
+    });
+    showBatchProgress(100, tr('Обрабатываем строки…'), true);
+    renderBatchResults(data);
+  } catch (err) {
+    setBatchError(tf('Не удалось выполнить пакетную обработку: {error}', { error: err.message }));
+  } finally {
+    batchBusy = false;
+    batchSubmitBtn.disabled = false;
+    setTimeout(() => {
+      if (!batchModal.classList.contains('hidden')) {
+        batchProgressWrap.classList.add('hidden');
+      }
+    }, 700);
   }
 }
 
@@ -2798,16 +3636,16 @@ async function removeIfEmpty(invId) {
 const PROGRESS_COPY = {
   username: {
     title: tr('Идёт поиск по нику…'),
-    ai: tr('Sherlock и Maigret проверяют тысячи сайтов. AI-этапы могут занять несколько минут; '
+    ai: tr('Sherlock, Maigret и WhatsMyName проверяют тысячи сайтов. AI-этапы могут занять несколько минут; '
       + 'если LLM недоступна или не уложилась в таймаут, Skyfall покажет сырые данные.'),
-    raw: tr('Sherlock и Maigret проверяют тысячи сайтов. AI отключён: будут показаны сырые профили.'),
+    raw: tr('Sherlock, Maigret и WhatsMyName проверяют тысячи сайтов. AI отключён: будут показаны сырые профили.'),
   },
   email: {
     title: tr('Идёт поиск по email…'),
-    ai: tr('Holehe проверяет, где зарегистрирован email. Если Holehe не найдёт сайтов, запустится '
-      + 'Diablinda. Затем LLM фильтрует и анализирует результаты.'),
-    raw: tr('Holehe проверяет, где зарегистрирован email. Если Holehe не найдёт сайтов, запустится '
-      + 'Diablinda. AI отключён: будут показаны сырые данные.'),
+    ai: tr('Holehe проверяет, где зарегистрирован email, EmailRep — его репутацию. Если Holehe не найдёт '
+      + 'сайтов, запустится Diablinda. Затем LLM фильтрует и анализирует результаты.'),
+    raw: tr('Holehe проверяет, где зарегистрирован email, EmailRep — его репутацию. Если Holehe не найдёт '
+      + 'сайтов, запустится Diablinda. AI отключён: будут показаны сырые данные.'),
   },
   domain: {
     title: tr('Идёт анализ домена…'),
@@ -2866,6 +3704,7 @@ async function submitInvestigation(event) {
         value,
         language: 'ru',
         use_ai: !rawModeCheckbox.checked,
+        scan_profile: scanProfile ? scanProfile.value : 'deep',
       },
     });
 
@@ -2935,7 +3774,7 @@ const TYPE_HINTS = {
   email: {
     label: tr('Email'),
     placeholder: tr('Например: user@example.com'),
-    hint: tr('Проверим, где зарегистрирован этот email (Holehe).'),
+    hint: tr('Проверим, где зарегистрирован этот email (Holehe + EmailRep).'),
   },
   domain: {
     label: tr('Домен'),
@@ -2979,6 +3818,71 @@ function init() {
   form.addEventListener('submit', submitInvestigation);
   form.querySelectorAll('input[name="input_type"]').forEach((radio) => {
     radio.addEventListener('change', updateTypeUI);
+  });
+
+  openImageSearchBtn.addEventListener('click', openImageModal);
+  imageForm.addEventListener('submit', submitImageForm);
+  imageFileInput.addEventListener('change', () => {
+    updateImageSelection(imageFileInput.files && imageFileInput.files[0]);
+  });
+  document.querySelectorAll('[data-close-image-modal]').forEach((node) => {
+    node.addEventListener('click', closeImageModal);
+  });
+
+  openGeoBtn.addEventListener('click', openGeoModal);
+  geoForm.addEventListener('submit', submitGeoForm);
+  geoFileInput.addEventListener('change', () => {
+    updateGeoSelection(geoFileInput.files && geoFileInput.files[0]);
+  });
+  document.querySelectorAll('[data-close-geo-modal]').forEach((node) => {
+    node.addEventListener('click', closeGeoModal);
+  });
+
+  openBatchBtn.addEventListener('click', openBatchModal);
+  batchForm.addEventListener('submit', submitBatchForm);
+  batchFileInput.addEventListener('change', () => {
+    updateBatchSelection(batchFileInput.files && batchFileInput.files[0]);
+  });
+  document.querySelectorAll('[data-close-batch-modal]').forEach((node) => {
+    node.addEventListener('click', closeBatchModal);
+  });
+
+  // Drag-and-drop for both image modals.
+  ['dragenter', 'dragover'].forEach((eventName) => {
+    imageDrop.addEventListener(eventName, (event) => {
+      event.preventDefault();
+      imageDrop.classList.add('is-dragover');
+    });
+  });
+  ['dragleave', 'drop'].forEach((eventName) => {
+    imageDrop.addEventListener(eventName, (event) => {
+      event.preventDefault();
+      imageDrop.classList.remove('is-dragover');
+    });
+  });
+  imageDrop.addEventListener('drop', (event) => {
+    const file = event.dataTransfer && event.dataTransfer.files
+      ? event.dataTransfer.files[0]
+      : null;
+    acceptDroppedImage(file);
+  });
+  ['dragenter', 'dragover'].forEach((eventName) => {
+    geoDrop.addEventListener(eventName, (event) => {
+      event.preventDefault();
+      geoDrop.classList.add('is-dragover');
+    });
+  });
+  ['dragleave', 'drop'].forEach((eventName) => {
+    geoDrop.addEventListener(eventName, (event) => {
+      event.preventDefault();
+      geoDrop.classList.remove('is-dragover');
+    });
+  });
+  geoDrop.addEventListener('drop', (event) => {
+    const file = event.dataTransfer && event.dataTransfer.files
+      ? event.dataTransfer.files[0]
+      : null;
+    acceptDroppedGeo(file);
   });
 
   targetInvestigation.addEventListener('change', async () => {
@@ -3068,6 +3972,18 @@ function init() {
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
+    if (!batchModal.classList.contains('hidden')) {
+      closeBatchModal();
+      return;
+    }
+    if (!geoModal.classList.contains('hidden')) {
+      closeGeoModal();
+      return;
+    }
+    if (!imageModal.classList.contains('hidden')) {
+      closeImageModal();
+      return;
+    }
     if (!nodeModal.classList.contains('hidden')) {
       closeNodeModal();
       return;

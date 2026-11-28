@@ -86,20 +86,43 @@
         <!-- Value -->
         <div class="field">
           <label for="value" class="field__label" id="valueLabel">{{ wt('Значение') }}</label>
-          <input
-            type="text"
-            id="value"
-            name="value"
-            class="field__input"
-            placeholder="{{ wt('Например: octocat') }}"
-            autocomplete="off"
-            spellcheck="false"
-            required
-            minlength="1"
-            maxlength="200"
-            autofocus
-          >
+          <div class="field__input-action">
+            <input
+              type="text"
+              id="value"
+              name="value"
+              class="field__input"
+              placeholder="{{ wt('Например: octocat') }}"
+              autocomplete="off"
+              spellcheck="false"
+              required
+              minlength="1"
+              maxlength="200"
+              autofocus
+            >
+            <button type="button" class="btn btn--ghost btn--sm" id="openImageSearchBtn"
+                    title="{{ wt('Найти страницы, где встречается изображение') }}">
+              🖼️ <span>{{ wt('Поиск по картинке') }}</span>
+            </button>
+            <button type="button" class="btn btn--ghost btn--sm" id="openGeoBtn"
+                    title="{{ wt('Извлечь EXIF, OCR и подсказки для геосинта') }}">
+              📍 <span>{{ wt('Геосинт по фото') }}</span>
+            </button>
+          </div>
           <p class="field__hint" id="valueHint">{{ wt('Введи ник, который хочешь проверить.') }}</p>
+        </div>
+
+        <!-- Scan profile -->
+        <div class="field">
+          <label for="scanProfile" class="field__label">{{ wt('Профиль сканирования') }}</label>
+          <select id="scanProfile" class="field__select">
+            <option value="deep">{{ wt('deep — все инструменты + LLM') }}</option>
+            <option value="fast">{{ wt('fast — только Sherlock + Maigret') }}</option>
+            <option value="passive">{{ wt('passive — без активных запросов к сайтам') }}</option>
+          </select>
+          <p class="field__hint">
+            {{ wt('Fast пропускает Holehe, theHarvester и ThreatFox. Passive не делает активных запросов к целевым сайтам.') }}
+          </p>
         </div>
 
         <!-- Where to add the result -->
@@ -134,9 +157,14 @@
               <small>{{ wt('Быстрее: только сбор и сырые данные') }}</small>
             </span>
           </label>
-          <button type="submit" class="btn btn--primary" id="submit-btn">
-            <span class="btn__label">{{ wt('🔎 Расследовать') }}</span>
-          </button>
+          <div class="form__actions-right">
+            <button type="button" class="btn btn--ghost btn--sm" id="openBatchBtn">
+              📄 <span>{{ wt('Пакетный поиск') }}</span>
+            </button>
+            <button type="submit" class="btn btn--primary" id="submit-btn">
+              <span class="btn__label">{{ wt('🔎 Расследовать') }}</span>
+            </button>
+          </div>
         </div>
       </form>
     </section>
@@ -146,7 +174,7 @@
       <div class="progress__spinner" aria-hidden="true"></div>
       <p class="progress__text">
         <span class="progress__title" id="progressTitle">{{ wt('Идёт сбор данных и анализ…') }}</span>
-        <small id="progressHint">{{ wt('Sherlock и Maigret проверяют тысячи сайтов. AI-этапы могут занять несколько минут; если LLM недоступна или не уложилась в таймаут, Skyfall покажет сырые данные.') }}</small>
+        <small id="progressHint">{{ wt('Sherlock, Maigret и WhatsMyName проверяют тысячи сайтов. AI-этапы могут занять несколько минут; если LLM недоступна или не уложилась в таймаут, Skyfall покажет сырые данные.') }}</small>
       </p>
     </section>
 
@@ -339,7 +367,7 @@
 
   <!-- ═══════════ FOOTER ═══════════ -->
   <footer class="footer">
-    <p>Skyfall OSINT Helper · Powered by Sherlock · Maigret · Holehe · Diablinda · theHarvester · ThreatFox · Ollama / OpenAI / OpenRouter</p>
+    <p>Skyfall OSINT Helper · Powered by Sherlock · Maigret · WhatsMyName · Holehe · Diablinda · EmailRep · theHarvester · ThreatFox · Ollama / OpenAI / OpenRouter</p>
     <button type="button" class="btn btn--ghost btn--sm footer__logs" id="downloadLogsBtn"
             title="{{ wt('Скачать последний лог-файл Skyfall') }}">
       {{ wt('📥 Скачать логи') }}
@@ -485,6 +513,193 @@
           <button type="submit" class="btn btn--primary">{{ wt('Сохранить') }}</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ═══════════ MODAL: REVERSE IMAGE SEARCH ═══════════ -->
+  <div class="modal hidden" id="imageModal" role="dialog" aria-modal="true" aria-labelledby="imageModalTitle">
+    <div class="modal__backdrop" data-close-image-modal></div>
+    <div class="modal__panel modal__panel--wide image-modal__panel">
+      <div class="modal__head">
+        <h3 class="modal__title" id="imageModalTitle">{{ wt('🖼️ Поиск по картинке') }}</h3>
+        <button type="button" class="modal__close" data-close-image-modal aria-label="{{ wt('Закрыть') }}">×</button>
+      </div>
+
+      <p class="image-modal__intro">
+        {{ wt('Загрузите изображение — Skyfall найдёт страницы, где оно встречается.') }}
+      </p>
+
+      <form id="imageForm" class="modal__form">
+        <label class="image-drop" for="imageFile" id="imageDrop">
+          <input type="file" id="imageFile" name="file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp,image/tiff" required>
+          <span class="image-drop__icon" aria-hidden="true">🖼️</span>
+          <span class="image-drop__title" id="imageFileName">{{ wt('Выберите изображение') }}</span>
+          <span class="image-drop__hint">
+            {{ wt('Перетащите файл сюда или нажмите, чтобы выбрать (JPG, PNG, WEBP, GIF, BMP, TIFF; до 10 МБ).') }}
+          </span>
+        </label>
+
+        <div class="image-preview hidden" id="imagePreviewWrap">
+          <img class="image-preview__img" id="imagePreview" alt="">
+          <div class="image-preview__meta" id="imagePreviewMeta"></div>
+        </div>
+
+        <div class="image-progress hidden" id="imageProgressWrap" aria-live="polite">
+          <div class="image-progress__track">
+            <div class="image-progress__fill" id="imageProgressBar"></div>
+          </div>
+          <p class="image-progress__text" id="imageProgressText">{{ wt('Загружаем изображение…') }}</p>
+        </div>
+
+        <div class="image-error hidden" id="imageError" role="alert"></div>
+
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close-image-modal>{{ wt('Отмена') }}</button>
+          <button type="submit" class="btn btn--primary" id="imageSubmitBtn" disabled>
+            {{ wt('🔎 Найти') }}
+          </button>
+        </div>
+      </form>
+
+      <section class="image-results hidden" id="imageResults" aria-live="polite">
+        <div class="image-results__head">
+          <h4 class="image-results__title">{{ wt('Совпадения') }}</h4>
+          <span class="image-results__count" id="imageResultsCount"></span>
+        </div>
+        <div class="image-results__grid" id="imageResultsGrid"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ═══════════ MODAL: IMAGE GEOLOCATION HELPER ═══════════ -->
+  <div class="modal hidden" id="geoModal" role="dialog" aria-modal="true" aria-labelledby="geoModalTitle">
+    <div class="modal__backdrop" data-close-geo-modal></div>
+    <div class="modal__panel modal__panel--wide geo-modal__panel">
+      <div class="modal__head">
+        <h3 class="modal__title" id="geoModalTitle">{{ wt('📍 Геосинт по фото') }}</h3>
+        <button type="button" class="modal__close" data-close-geo-modal aria-label="{{ wt('Закрыть') }}">×</button>
+      </div>
+
+      <div class="geo-warning" role="note">
+        ⚠️ {{ wt('Это помощник. Точное место определяет человек. Тени требуют ручного измерения') }}
+      </div>
+
+      <p class="image-modal__intro">
+        {{ wt('Skyfall извлечёт EXIF/GPS, текст через OCR и проверит geolens. Место по картинке не угадывается.') }}
+      </p>
+
+      <form id="geoForm" class="modal__form">
+        <label class="image-drop" for="geoFile" id="geoDrop">
+          <input type="file" id="geoFile" name="file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp,image/tiff" required>
+          <span class="image-drop__icon" aria-hidden="true">📍</span>
+          <span class="image-drop__title" id="geoFileName">{{ wt('Выберите изображение') }}</span>
+          <span class="image-drop__hint">
+            {{ wt('Перетащите файл сюда или нажмите, чтобы выбрать (JPG, PNG, WEBP, GIF, BMP, TIFF; до 10 МБ).') }}
+          </span>
+        </label>
+
+        <div class="image-preview hidden" id="geoPreviewWrap">
+          <img class="image-preview__img" id="geoPreview" alt="">
+          <div class="image-preview__meta" id="geoPreviewMeta"></div>
+        </div>
+
+        <div class="image-progress hidden" id="geoProgressWrap" aria-live="polite">
+          <div class="image-progress__track">
+            <div class="image-progress__fill" id="geoProgressBar"></div>
+          </div>
+          <p class="image-progress__text" id="geoProgressText">{{ wt('Загружаем изображение…') }}</p>
+        </div>
+
+        <div class="image-error hidden" id="geoError" role="alert"></div>
+
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close-geo-modal>{{ wt('Отмена') }}</button>
+          <button type="submit" class="btn btn--primary" id="geoSubmitBtn" disabled>
+            {{ wt('📍 Анализировать') }}
+          </button>
+        </div>
+      </form>
+
+      <section class="geo-results hidden" id="geoResults" aria-live="polite">
+        <section class="geo-section">
+          <h4 class="geo-section__title">{{ wt('EXIF и GPS') }}</h4>
+          <div class="geo-exif" id="geoExif"></div>
+        </section>
+        <section class="geo-section">
+          <h4 class="geo-section__title">{{ wt('Анализ теней') }}</h4>
+          <div class="geo-shadow" id="geoShadow"></div>
+        </section>
+        <section class="geo-section">
+          <h4 class="geo-section__title">{{ wt('Текст на фото (OCR)') }}</h4>
+          <pre class="geo-ocr" id="geoOcr"></pre>
+        </section>
+      </section>
+    </div>
+  </div>
+
+  <!-- ═══════════ MODAL: BATCH INVESTIGATION ═══════════ -->
+  <div class="modal hidden" id="batchModal" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
+    <div class="modal__backdrop" data-close-batch-modal></div>
+    <div class="modal__panel modal__panel--wide batch-modal__panel">
+      <div class="modal__head">
+        <h3 class="modal__title" id="batchModalTitle">{{ wt('📄 Пакетный поиск') }}</h3>
+        <button type="button" class="modal__close" data-close-batch-modal aria-label="{{ wt('Закрыть') }}">×</button>
+      </div>
+
+      <p class="batch-help">
+        {{ wt('Одна строка — один запрос. Тип определяется автоматически: email, ник или домен. Неизвестные строки пропускаются.') }}
+      </p>
+
+      <form id="batchForm" class="modal__form">
+        <label class="field" for="batchFile">
+          <span class="field__label">{{ wt('Файл со списком (.txt)') }}</span>
+          <input class="field__input" type="file" id="batchFile" name="file" accept=".txt,text/plain" required>
+          <span class="field__hint" id="batchFileName">{{ wt('По одному значению на строку; строки с # игнорируются.') }}</span>
+        </label>
+
+        <label class="field" for="batchType">
+          <span class="field__label">{{ wt('Тип входа') }}</span>
+          <select class="field__select" id="batchType">
+            <option value="auto">{{ wt('Автоопределение') }}</option>
+            <option value="username">{{ wt('Ник') }}</option>
+            <option value="email">{{ wt('Email') }}</option>
+            <option value="domain">{{ wt('Домен') }}</option>
+          </select>
+        </label>
+
+        <label class="field" for="batchProfile">
+          <span class="field__label">{{ wt('Профиль сканирования') }}</span>
+          <select class="field__select" id="batchProfile">
+            <option value="deep">{{ wt('deep — все инструменты + LLM') }}</option>
+            <option value="fast">{{ wt('fast — только Sherlock + Maigret') }}</option>
+            <option value="passive">{{ wt('passive — без активных запросов к сайтам') }}</option>
+          </select>
+        </label>
+
+        <div class="image-progress hidden" id="batchProgressWrap" aria-live="polite">
+          <div class="image-progress__track">
+            <div class="image-progress__fill" id="batchProgressBar"></div>
+          </div>
+          <p class="image-progress__text" id="batchProgressText">{{ wt('Загружаем файл…') }}</p>
+        </div>
+
+        <div class="image-error hidden" id="batchError" role="alert"></div>
+
+        <div class="modal__actions">
+          <button type="button" class="btn btn--ghost" data-close-batch-modal>{{ wt('Отмена') }}</button>
+          <button type="submit" class="btn btn--primary" id="batchSubmitBtn" disabled>
+            {{ wt('🚀 Запустить пакет') }}
+          </button>
+        </div>
+      </form>
+
+      <section class="batch-results hidden" id="batchResults" aria-live="polite">
+        <div class="batch-results__head">
+          <h4 class="geo-section__title">{{ wt('Результаты обработки') }}</h4>
+          <span class="image-results__count" id="batchSummary"></span>
+        </div>
+        <div class="batch-items" id="batchItems"></div>
+      </section>
     </div>
   </div>
 

@@ -35,11 +35,51 @@ class InvestigateRequest(BaseModel):
         default=True,
         description="False — Raw Mode: без фильтрации и анализа через LLM",
     )
+    use_dorks: bool = Field(
+        default=False,
+        description=(
+            "True — сгенерировать Google Dorks через LLM и проверить их "
+            "через DuckDuckGo (требует AI-режим)"
+        ),
+    )
+    scan_profile: Optional[str] = Field(
+        default=None,
+        pattern="^(fast|deep|passive)$",
+        description=(
+            "Профиль сканирования: fast (Sherlock+Maigret), "
+            "deep (все инструменты + LLM), passive (без активных запросов)"
+        ),
+    )
 
 
 # ============================================================
 # OUTGOING RESPONSES
 # ============================================================
+
+class ReverseImageResponse(BaseModel):
+    """Response to /api/reverse-image."""
+    ok: bool = True
+    image: str = ""
+    provider: str = "auto"
+    count: int = 0
+    urls: list[str] = Field(default_factory=list)
+    connections: list[dict] = Field(default_factory=list)
+    error: Optional[str] = None
+
+
+class GeolocateImageResponse(BaseModel):
+    """Response to /api/geolocate-image."""
+    ok: bool = True
+    image: str = ""
+    exif: dict = Field(default_factory=dict)
+    shadow_analysis: dict = Field(default_factory=dict)
+    ocr_text: str = ""
+    ocr: dict = Field(default_factory=dict)
+    disclaimer: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    note: str = ""
+    error: Optional[str] = None
+
 
 class HealthResponse(BaseModel):
     """Response to /api/health."""
@@ -65,6 +105,7 @@ class InvestigateResponse(BaseModel):
     error: Optional[str] = None
     ai_used: bool = True
     mode: Optional[str] = None
+    scan_profile: str = ""
     llm_provider: str = "ollama"
     llm_model: str = ""
 
@@ -72,6 +113,28 @@ class InvestigateResponse(BaseModel):
 # ============================================================
 # INVESTIGATIONS (a graph assembled manually)
 # ============================================================
+
+class BatchItemResult(BaseModel):
+    """One line processed by /api/investigate-batch."""
+    index: int
+    input: str
+    input_type: str
+    value: str
+    status: str = "ok"
+    message: str = ""
+    result: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class BatchInvestigateResponse(BaseModel):
+    """Response to /api/investigate-batch."""
+    ok: bool = True
+    total: int = 0
+    processed: int = 0
+    skipped: int = 0
+    errors: int = 0
+    results: list[BatchItemResult] = Field(default_factory=list)
+
 
 class InvestigationCreate(BaseModel):
     """Creating an empty investigation."""

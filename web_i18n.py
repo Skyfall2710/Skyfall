@@ -51,14 +51,100 @@ WEB_EN = {
     "Режим без AI": "No AI mode",
     "Быстрее: только сбор и сырые данные": "Faster: collection and raw data only",
     "🔎 Расследовать": "🔎 Investigate",
+    "Поиск по картинке": "Image search",
+    "🖼️ Поиск по картинке": "🖼️ Image search",
+    "Найти страницы, где встречается изображение": "Find pages where the image appears",
+    "Загрузите изображение — Skyfall найдёт страницы, где оно встречается.":
+        "Upload an image — Skyfall will find pages where it appears.",
+    "Выберите изображение": "Choose an image",
+    "Перетащите файл сюда или нажмите, чтобы выбрать (JPG, PNG, WEBP, GIF, BMP, TIFF; до 10 МБ).":
+        "Drop a file here or click to choose (JPG, PNG, WEBP, GIF, BMP, TIFF; up to 10 MB).",
+    "Загружаем изображение…": "Uploading image…",
+    "Ищем совпадения…": "Searching for matches…",
+    "🔎 Найти": "🔎 Search",
+    "📍 Геосинт по фото": "📍 Image geolocation",
+    "Геосинт по фото": "Image geolocation",
+    "Извлечь EXIF, OCR и подсказки для геосинта":
+        "Extract EXIF, OCR, and geolocation hints",
+    "Это помощник. Точное место определяет человек. Тени требуют ручного измерения":
+        "This is a helper. A human determines the exact location. "
+        "Shadows require manual measurement",
+    "Skyfall извлечёт EXIF/GPS, текст через OCR и проверит geolens. Место по картинке не угадывается.":
+        "Skyfall extracts EXIF/GPS, OCR text, and checks geolens. "
+        "It does not guess the location from the image.",
+    "📍 Анализировать": "📍 Analyze",
+    "📄 Пакетный поиск": "📄 Batch search",
+    "Пакетный поиск": "Batch search",
+    "Одна строка — один запрос. Тип определяется автоматически: email, ник или домен. Неизвестные строки пропускаются.":
+        "One line per query. The type is detected automatically: email, username, or domain. "
+        "Unknown lines are skipped.",
+    "Файл со списком (.txt)": "List file (.txt)",
+    "По одному значению на строку; строки с # игнорируются.":
+        "One value per line; lines starting with # are ignored.",
+    "Тип входа": "Input type",
+    "Профиль сканирования": "Scan profile",
+    "deep — все инструменты + LLM": "deep — all tools + LLM",
+    "fast — только Sherlock + Maigret": "fast — Sherlock + Maigret only",
+    "passive — без активных запросов к сайтам": "passive — no active requests to target sites",
+    "Fast пропускает Holehe, theHarvester и ThreatFox. Passive не делает активных запросов к целевым сайтам.":
+        "Fast skips Holehe, theHarvester, and ThreatFox. Passive makes no active requests to target sites.",
+    "Автоопределение": "Auto-detect",
+    "Загружаем файл…": "Uploading file…",
+    "🚀 Запустить пакет": "🚀 Run batch",
+    "Результаты обработки": "Processing results",
+    "Сетевая ошибка при загрузке файла": "Network error while uploading the file",
+    "Превышено время ожидания обработки": "Batch processing timed out",
+    "{processed} обработано · {skipped} пропущено · {errors} ошибок":
+        "{processed} processed · {skipped} skipped · {errors} errors",
+    "Нет строк для обработки.": "There are no lines to process.",
+    "Выберите файл со списком.": "Choose a list file.",
+    "Обрабатываем строки…": "Processing lines…",
+    "Не удалось выполнить пакетную обработку: {error}":
+        "Batch processing failed: {error}",
+    "EXIF и GPS": "EXIF and GPS",
+    "Анализ теней": "Shadow analysis",
+    "Текст на фото (OCR)": "Text in the image (OCR)",
+    "Анализируем изображение…": "Analyzing the image…",
+    "Превышено время ожидания анализа": "Image analysis timed out",
+    "Не удалось выполнить геосинт: {error}":
+        "Image geolocation failed: {error}",
+    "EXIF не найден": "EXIF not found",
+    "GPS не найден": "GPS not found",
+    "Открыть карту": "Open map",
+    "Высота": "Altitude",
+    "Дата": "Date",
+    "Камера": "Camera",
+    "Объектив": "Lens",
+    "ПО": "Software",
+    "Тени требуют ручного измерения": "Shadows require manual measurement",
+    "Анализ теней недоступен": "Shadow analysis unavailable",
+    "Данные geolens": "geolens data",
+    "Текст не найден": "No text found",
+    "OCR недоступен": "OCR unavailable",
+    "Совпадения": "Matches",
+    "Выберите файл изображения.": "Choose an image file.",
+    "Выберите файл изображения (JPG, PNG, WEBP, GIF, BMP, TIFF).":
+        "Choose an image file (JPG, PNG, WEBP, GIF, BMP, TIFF).",
+    "Файл слишком большой. Лимит: {limit}.":
+        "The file is too large. Limit: {limit}.",
+    "Сетевая ошибка при загрузке изображения": "Network error while uploading the image",
+    "Превышено время ожидания поиска": "Image search timed out",
+    "{count} совпадений": "{count} matches",
+    "{count} связей image_match": "{count} image_match connections",
+    "Ничего не найдено. Попробуйте другое изображение.":
+        "Nothing found. Try another image.",
+    "Ссылка": "Link",
+    "Не удалось выполнить обратный поиск: {error}":
+        "Reverse image search failed: {error}",
+    "Найдено совпадений: {count}": "Matches found: {count}",
     "Идёт расследование…": "Investigation in progress…",
 
     # ------------------------------------------------------------
     # Progress / error
     # ------------------------------------------------------------
     "Идёт сбор данных и анализ…": "Collecting data and analyzing…",
-    "Sherlock и Maigret проверяют тысячи сайтов. AI-этапы могут занять несколько минут; если LLM недоступна или не уложилась в таймаут, Skyfall покажет сырые данные.":
-        "Sherlock and Maigret are checking thousands of sites. AI stages can take several minutes; "
+    "Sherlock, Maigret и WhatsMyName проверяют тысячи сайтов. AI-этапы могут занять несколько минут; если LLM недоступна или не уложилась в таймаут, Skyfall покажет сырые данные.":
+        "Sherlock, Maigret, and WhatsMyName are checking thousands of sites. AI stages can take several minutes; "
         "if the LLM is unavailable or times out, Skyfall will show raw data.",
     "Ошибка": "Error",
     "Ошибка анализа: {error}": "Analysis error: {error}",
@@ -91,6 +177,7 @@ WEB_EN = {
     "🧹 Фильтрация сайтов": "🧹 Site filtering",
     "Оставлено": "Kept",
     "Отброшено": "Dropped",
+    "Возможен фейк": "Possible fake",
     "🧠 Ход мысли на этапе фильтрации": "🧠 Filtering reasoning",
     "найдено в: ": "found in: ",
     "Доказательство: ": "Evidence: ",
@@ -319,8 +406,8 @@ WEB_EN = {
     "Введи значение для поиска.": "Enter a value to search for.",
     "Неизвестная ошибка": "Unknown error",
     "Например: user@example.com": "Example: user@example.com",
-    "Проверим, где зарегистрирован этот email (Holehe).":
-        "Check where this email is registered (Holehe).",
+    "Проверим, где зарегистрирован этот email (Holehe + EmailRep).":
+        "Check where this email is registered (Holehe + EmailRep).",
     "Например: example.com": "Example: example.com",
     "Соберём emails и субдомены через theHarvester.":
         "Collect emails and subdomains with the Harvester.",
@@ -329,16 +416,18 @@ WEB_EN = {
     # Progress copy (JS)
     # ------------------------------------------------------------
     "Идёт поиск по нику…": "Searching by username…",
-    "Sherlock и Maigret проверяют тысячи сайтов. AI отключён: будут показаны сырые профили.":
-        "Sherlock and Maigret are checking thousands of sites. "
+    "Sherlock, Maigret и WhatsMyName проверяют тысячи сайтов. AI отключён: будут показаны сырые профили.":
+        "Sherlock, Maigret, and WhatsMyName are checking thousands of sites. "
         "AI is off: raw profiles will be shown.",
     "Идёт поиск по email…": "Searching by email…",
-    "Holehe проверяет, где зарегистрирован email. Если Holehe не найдёт сайтов, запустится Diablinda. Затем LLM фильтрует и анализирует результаты.":
-        "Holehe checks where the email is registered. If Holehe finds no sites, "
-        "Diablinda runs as a fallback. The LLM then filters and analyzes the results.",
-    "Holehe проверяет, где зарегистрирован email. Если Holehe не найдёт сайтов, запустится Diablinda. AI отключён: будут показаны сырые данные.":
-        "Holehe checks where the email is registered. If Holehe finds no sites, "
-        "Diablinda runs as a fallback. AI is off: raw data will be shown.",
+    "Holehe проверяет, где зарегистрирован email, EmailRep — его репутацию. Если Holehe не найдёт сайтов, запустится Diablinda. Затем LLM фильтрует и анализирует результаты.":
+        "Holehe checks where the email is registered and EmailRep checks its reputation. "
+        "If Holehe finds no sites, Diablinda runs as a fallback. "
+        "The LLM then filters and analyzes the results.",
+    "Holehe проверяет, где зарегистрирован email, EmailRep — его репутацию. Если Holehe не найдёт сайтов, запустится Diablinda. AI отключён: будут показаны сырые данные.":
+        "Holehe checks where the email is registered and EmailRep checks its reputation. "
+        "If Holehe finds no sites, Diablinda runs as a fallback. "
+        "AI is off: raw data will be shown.",
     "Идёт анализ домена…": "Analyzing the domain…",
     "theHarvester собирает emails, субдомены и хосты, ThreatFox проверяет IOC. Затем LLM фильтрует и анализирует данные.":
         "theHarvester collects emails, subdomains, and hosts; ThreatFox checks IOCs. "

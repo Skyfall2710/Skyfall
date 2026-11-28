@@ -21,7 +21,9 @@
 import re
 import subprocess
 
+import config
 from logger import get_logger
+from utils.proxy_manager import get_working_proxy, mask_proxy, proxy_env
 
 
 logger = get_logger("tools.holehe")
@@ -134,6 +136,10 @@ def parse_holehe_output(raw: str) -> dict:
 def run_holehe(email: str) -> dict:
     """
     Runs Holehe for an email.
+
+    Holehe has no --proxy flag, so HTTP(S)_PROXY/ALL_PROXY environment
+    variables are used. If a proxy fails, the call is retried directly once.
+
     Returns:
     {
       "email": "...",
@@ -150,41 +156,96 @@ def run_holehe(email: str) -> dict:
         "--no-clear",
     ]
 
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    proxy = None
+    if config.USE_PROXY:
+        try:
+            proxy = get_working_proxy()
+        except Exception as exc:
+            logger.warning("Не удалось получить прокси для Holehe: %s", exc)
+        if proxy:
+            logger.info("Holehe через прокси %s", mask_proxy(proxy))
+        else:
+            logger.warning("Рабочий прокси не найден — Holehe напрямую")
+
+    attempts = [proxy, None] if proxy else [None]
+    last_error = None
+
+    for index, attempt in enumerate(attempts):
+        using_proxy = bool(attempt)
+        if index > 0:
+            logger.warning("Holehe fallback на прямое соединение после прокси")
+
+        env = proxy_env(attempt) if attempt else None
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env=env,
+            )
+        except FileNotFoundError:
+            logger.warning("Holehe не найден")
+            return {"email": email, "found": [], "rate_limited": [],
+                    "error": "Holehe не найден"}
+        except subprocess.TimeoutExpired:
+            if using_proxy and index + 1 < len(attempts):
+                logger.warning("Holehe timeout через прокси — пробуем напрямую")
+                last_error = "Holehe не успел за 3 минуты"
+                continue
+            logger.warning("Holehe timeout (180 сек)")
+            return {"email": email, "found": [], "rate_limited": [],
+                    "error": "Holehe не успел за 3 минуты"}
+        except Exception as exc:
+            logger.error("Ошибка Holehe: %s", exc, exc_info=True)
+            if using_proxy and index + 1 < len(attempts):
+                last_error = f"Holehe: {exc}"
+                continue
+            return {"email": email, "found": [], "rate_limited": [],
+                    "error": f"Holehe: {exc}"}
+
         raw = result.stdout or ""
-    except FileNotFoundError:
-        logger.warning("Holehe не найден")
-        return {"email": email, "found": [], "rate_limited": [],
-                "error": "Holehe не найден"}
-    except subprocess.TimeoutExpired:
-        logger.warning("Holehe timeout (180 сек)")
-        return {"email": email, "found": [], "rate_limited": [],
-                "error": "Holehe не успел за 3 минуты"}
-    except Exception as exc:
-        logger.error("Ошибка Holehe: %s", exc, exc_info=True)
-        return {"email": email, "found": [], "rate_limited": [],
-                "error": f"Holehe: {exc}"}
+        parsed = parse_holehe_output(raw)
+        rate_limited = parsed["rate_limited"]
 
-    parsed = parse_holehe_output(raw)
+        # A proxy that yields only rate limits or a non-zero exit is not
+        # useful; retry directly before giving up.
+        if using_proxy and not parsed["found"] and (
+            result.returncode != 0 or rate_limited or not raw.strip()
+        ):
+            logger.warning(
+                "Holehe через прокси не дал результатов "
+                "(код %s, rate-limit %s) — fallback на прямое соединение",
+                result.returncode, len(rate_limited),
+            )
+            last_error = (
+                (result.stderr or "").strip()[:500]
+                or "Holehe: прокси не дал результатов"
+            )
+            continue
 
-    response = {
-        "email": email,
-        "found": parsed["found"],
-        "rate_limited": parsed["rate_limited"],
-        "raw": raw[:5000],   # truncate so the JSON does not bloat
-    }
+        response = {
+            "email": email,
+            "found": parsed["found"],
+            "rate_limited": rate_limited,
+            "raw": raw[:5000],   # truncate so the JSON does not bloat
+        }
 
-    # If Holehe failed but printed something — keep stderr for diagnostics.
-    logger.info(
-        "Holehe завершен: найдено %s сайтов, rate-limit %s",
-        len(parsed["found"]), len(parsed["rate_limited"]),
-    )
+        logger.info(
+            "Holehe завершен: найдено %s сайтов, rate-limit %s",
+            len(parsed["found"]), len(rate_limited),
+        )
 
-    if result.returncode != 0 and not parsed["found"]:
-        stderr = (result.stderr or "").strip()
-        if stderr:
-            response["error"] = stderr[:500]
-            logger.warning("Holehe код %s, stderr: %s", result.returncode, stderr[:300])
+        if result.returncode != 0 and not parsed["found"]:
+            stderr = (result.stderr or "").strip()
+            if stderr:
+                response["error"] = stderr[:500]
+                logger.warning(
+                    "Holehe код %s, stderr: %s",
+                    result.returncode, stderr[:300],
+                )
+        return response
 
-    return response
+    logger.warning("Holehe не удался: %s", last_error)
+    return {"email": email, "found": [], "rate_limited": [],
+            "error": last_error or "Holehe: неизвестная ошибка"}

@@ -18,6 +18,8 @@ import os
 import re
 import textwrap
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import requests
 
@@ -35,6 +37,16 @@ from tools.holehe import run_holehe
 from tools.diablinda import run_diablinda
 from tools.theharvester import run_theharvester
 from tools.threatfox import check_many
+from tools.whatsmyname import run_wmn
+from tools.emailrep import check_emailrep
+from tools.dork_runner import run_dorks, last_error as dork_last_error
+from utils.type_detector import clean_value, normalize_input
+from tools.leakcheck import check_leaks, last_error as leak_last_error
+from correlation import apply_correlation_rules
+from tools.profile_detector import (
+    FAKE_CONFIDENCE_THRESHOLD,
+    analyze_profile_authenticity,
+)
 
 import i18n
 from banner import clear_console, print_banner
@@ -42,6 +54,12 @@ from logger import get_logger
 
 
 logger = get_logger("main")
+
+
+# ANSI colours for the CLI badge. They are harmless in non-TTY output too.
+_RED = "\033[91m"
+_BOLD = "\033[1m"
+_RESET = "\033[0m"
 
 
 # Maximum depth of the investigation chain (the original report — depth=0).
@@ -109,6 +127,11 @@ def _add_unique(target: list, value) -> None:
         target.append(value)
 
 
+def _url_dedup_key(url: str) -> str:
+    """Normalised key for merging the same profile found by several tools."""
+    return str(url or "").strip().lower().rstrip("/")
+
+
 def _add_site(normalized: dict, site_entry: dict) -> dict:
     """
     Adds a site to normalized["sites"] without creating duplicate URLs.
@@ -119,8 +142,9 @@ def _add_site(normalized: dict, site_entry: dict) -> dict:
     """
     url = site_entry.get("url")
     if url:
+        url_key = _url_dedup_key(url)
         for existing in normalized["sites"]:
-            if existing.get("url") != url:
+            if _url_dedup_key(existing.get("url")) != url_key:
                 continue
             if site_entry.get("data"):
                 merged = dict(existing.get("data") or {})
@@ -145,85 +169,302 @@ def _entity_key(entity: dict) -> str:
 # DATA COLLECTION
 # ============================================================
 
-def collect_by_username(username: str) -> dict:
-    data = {}
-    logger.info("Сбор по нику: %s", username)
+def _merge_username_results(results: dict) -> list:
+    """
+    Merges Sherlock / Maigret / WhatsMyName results into one URL-deduplicated
+    list. Metadata from any source is preserved.
+    """
+    merged = {}
+
+    for source, result in results.items():
+        if not isinstance(result, dict):
+            continue
+        for item in result.get("found") or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            key = _url_dedup_key(url)
+            if not key:
+                continue
+
+            existing = merged.get(key)
+            if existing is None:
+                entry = {
+                    "site": str(item.get("site") or "?").strip(),
+                    "url": url,
+                    "sources": [source],
+                }
+                if isinstance(item.get("data"), dict) and item["data"]:
+                    entry["data"] = dict(item["data"])
+                if item.get("category"):
+                    entry["category"] = str(item["category"])
+                merged[key] = entry
+                continue
+
+            if source not in existing["sources"]:
+                existing["sources"].append(source)
+            if item.get("site") and existing.get("site") in {"", "?"}:
+                existing["site"] = str(item["site"]).strip()
+            if isinstance(item.get("data"), dict) and item["data"]:
+                merged_data = dict(existing.get("data") or {})
+                merged_data.update(item["data"])
+                existing["data"] = merged_data
+            if item.get("category") and not existing.get("category"):
+                existing["category"] = str(item["category"])
+
+    return list(merged.values())
+
+
+def collect_by_username(username: str, scan_profile: str = None) -> dict:
+    """
+    Runs Sherlock, Maigret and WhatsMyName in parallel.
+
+    Profiles:
+      • deep    — Sherlock + Maigret + WhatsMyName;
+      • fast    — only Sherlock + Maigret (no WMN);
+      • passive — no active requests to target sites.
+    """
+    profile = config.resolve_scan_profile(scan_profile)
+    data = {"scan_profile": profile, "skipped_tools": []}
+    logger.info("Сбор по нику: %s (profile=%s)", username, profile)
+
+    if profile == "passive":
+        data["skipped_tools"] = ["sherlock", "maigret", "wmn"]
+        print(_ui(
+            "🟢 Passive: активные проверки ника пропущены.",
+            "🟢 Passive: active username checks skipped.",
+        ))
+        return data
 
     print(i18n.t("collect.sherlock", value=username))
-    data["sherlock"] = run_sherlock(username)
-    sherlock_count = len(data["sherlock"].get("found", []))
+    print(i18n.t("collect.maigret", value=username))
+    use_wmn = profile == "deep" and config.WMN_ENABLED
+    if use_wmn:
+        print(i18n.t("collect.wmn", value=username))
+    elif config.WMN_ENABLED:
+        data["skipped_tools"].append("wmn")
+
+    tasks = {
+        "sherlock": (run_sherlock, (username,)),
+        "maigret": (partial(run_maigret, top_sites=100), (username,)),
+    }
+    if use_wmn:
+        tasks["wmn"] = (run_wmn, (username,))
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = {
+            key: pool.submit(func, *args)
+            for key, (func, args) in tasks.items()
+        }
+        for key, future in futures.items():
+            try:
+                results[key] = future.result()
+            except Exception as exc:
+                logger.error("Ошибка %s: %s", key, exc, exc_info=True)
+                if key == "wmn":
+                    results[key] = []
+                else:
+                    results[key] = {
+                        "username": username,
+                        "found": [],
+                        "error": f"{key}: {exc}",
+                    }
+
+    sherlock = results.get("sherlock") or {"username": username, "found": []}
+    if not isinstance(sherlock, dict):
+        sherlock = {"username": username, "found": [], "error": "invalid Sherlock result"}
+    data["sherlock"] = sherlock
+    sherlock_count = len(sherlock.get("found", []))
     print(i18n.t("collect.found_sites", count=sherlock_count))
     logger.info("Sherlock: найдено %s сайтов", sherlock_count)
 
-    print(i18n.t("collect.maigret", value=username))
-    data["maigret"] = run_maigret(username, top_sites=100)
-    maigret_count = len(data["maigret"].get("found", []))
+    maigret = results.get("maigret") or {"username": username, "found": []}
+    if not isinstance(maigret, dict):
+        maigret = {"username": username, "found": [], "error": "invalid Maigret result"}
+    data["maigret"] = maigret
+    maigret_count = len(maigret.get("found", []))
     print(i18n.t("collect.found_sites", count=maigret_count))
     logger.info("Maigret: найдено %s профилей", maigret_count)
 
-    return data
+    if use_wmn:
+        wmn_result = results.get("wmn") or []
+        if isinstance(wmn_result, dict):
+            wmn_found = wmn_result.get("found") or []
+            wmn_error = wmn_result.get("error")
+        else:
+            wmn_found = wmn_result if isinstance(wmn_result, list) else []
+            wmn_error = None
+        # run_wmn() returns a list by contract; keep it as-is in raw_data and
+        # store the small metadata separately.
+        data["wmn"] = wmn_found
+        data["wmn_meta"] = {"username": username}
+        if wmn_error:
+            data["wmn_meta"]["error"] = wmn_error
+        print(i18n.t("collect.found_sites", count=len(wmn_found)))
+        logger.info("WhatsMyName: найдено %s профилей", len(wmn_found))
 
-
-def collect_by_email(email: str) -> dict:
-    """
-    Holehe — the primary tool.
-
-    If Holehe returned 0 results (rate limit / sites did not respond),
-    we run Diablinda as a fallback and merge the results.
-    """
-    data = {}
-
-    logger.info("Сбор по email: %s", email)
-    print(i18n.t("collect.holehe", value=email))
-    data["holehe"] = run_holehe(email)
-    holehe_found = data["holehe"].get("found", [])
-    print(i18n.t("collect.found_sites", count=len(holehe_found)))
-    logger.info("Holehe: найдено %s сайтов", len(holehe_found))
-
-    if not holehe_found:
-        print(i18n.t("collect.diablinda_fallback", value=email))
-        data["diablinda"] = run_diablinda(email)
-        diablinda_found = data["diablinda"].get("found", [])
-        print(i18n.t("collect.found_sites", count=len(diablinda_found)))
-        logger.info("Diablinda: найдено %s профилей", len(diablinda_found))
-
-        error = data["diablinda"].get("error")
-        if error:
-            print(i18n.t("collect.diablinda_error", error=error))
-            logger.warning("Diablinda: %s", error)
-
-    return data
-
-
-def collect_by_domain(domain: str) -> dict:
-    data = {}
-
-    logger.info("Сбор по домену: %s", domain)
-    print(i18n.t("collect.theharvester", value=domain))
-    data["theharvester"] = run_theharvester(domain, limit=100)
-    th = data["theharvester"]
-
-    print(i18n.t("collect.found_emails", count=len(th.get("emails", []))))
-    print(i18n.t("collect.found_subdomains", count=len(th.get("subdomains", []))))
+    data["combined"] = {
+        "username": username,
+        "found": _merge_username_results({
+            "sherlock": data.get("sherlock"),
+            "maigret": data.get("maigret"),
+            "wmn": {"found": data.get("wmn") or []},
+        }),
+    }
     logger.info(
-        "theHarvester: emails=%s subdomains=%s ips=%s",
-        len(th.get("emails", [])), len(th.get("subdomains", [])),
-        len(th.get("ips", [])),
+        "Объединено профилей после дедупликации по URL: %s",
+        len(data["combined"]["found"]),
     )
 
-    if th.get("error"):
-        print(i18n.t("collect.theharvester_error", error=th["error"]))
-        logger.warning("theHarvester: %s", th["error"])
+    return data
 
-    # --- ThreatFox: the domain + all subdomains + all IPs ---
+
+def collect_by_email(email: str, scan_profile: str = None) -> dict:
+    """
+    Holehe / Diablinda are active site checks and only run in `deep`.
+
+    EmailRep and Hudson Rock leakcheck are passive third-party API calls and
+    run in every profile (unless disabled/rate-limited).
+    """
+    profile = config.resolve_scan_profile(scan_profile)
+    data = {"scan_profile": profile, "skipped_tools": []}
+
+    logger.info("Сбор по email: %s (profile=%s)", email, profile)
+    holehe_found = []
+
+    if profile == "deep":
+        print(i18n.t("collect.holehe", value=email))
+        data["holehe"] = run_holehe(email)
+        holehe_found = data["holehe"].get("found", [])
+        print(i18n.t("collect.found_sites", count=len(holehe_found)))
+        logger.info("Holehe: найдено %s сайтов", len(holehe_found))
+
+        if not holehe_found:
+            print(i18n.t("collect.diablinda_fallback", value=email))
+            data["diablinda"] = run_diablinda(email)
+            diablinda_found = data["diablinda"].get("found", [])
+            print(i18n.t("collect.found_sites", count=len(diablinda_found)))
+            logger.info("Diablinda: найдено %s профилей", len(diablinda_found))
+
+            error = data["diablinda"].get("error")
+            if error:
+                print(i18n.t("collect.diablinda_error", error=error))
+                logger.warning("Diablinda: %s", error)
+    else:
+        data["skipped_tools"].extend(["holehe", "diablinda"])
+        print(_ui(
+            f"🟡 Профиль {profile}: Holehe/Diablinda пропущены.",
+            f"🟡 Profile {profile}: Holehe/Diablinda skipped.",
+        ))
+
+    if config.EMAILREP_ENABLED:
+        print(i18n.t("collect.emailrep", value=email))
+        try:
+            data["emailrep"] = check_emailrep(email)
+        except Exception as exc:  # the module should not raise; stay safe
+            logger.error("EmailRep: непредвиденная ошибка: %s", exc, exc_info=True)
+            data["emailrep"] = {
+                "email": email,
+                "reputation": "unknown",
+                "status": "unknown",
+                "references": 0,
+                "risk_flags": [],
+                "error": f"EmailRep: {exc}",
+            }
+        reputation = data["emailrep"].get("reputation")
+        if data["emailrep"].get("error"):
+            print(i18n.t("collect.emailrep_error", error=data["emailrep"]["error"]))
+            logger.warning("EmailRep: %s", data["emailrep"]["error"])
+        elif reputation in {"suspicious", "malicious"}:
+            print(i18n.t(
+                "collect.emailrep_suspicious",
+                reputation=reputation,
+                references=data["emailrep"].get("references", 0),
+            ))
+            logger.warning(
+                "EmailRep: %s — репутация %s (упоминаний: %s)",
+                email, reputation, data["emailrep"].get("references", 0),
+            )
+        else:
+            logger.info("EmailRep: %s — репутация %s", email, reputation)
+
+    if config.LEAKCHECK_ENABLED:
+        print(i18n.t("collect.leakcheck", value=email))
+        try:
+            leaks = check_leaks(email)
+        except Exception as exc:
+            logger.error("Leakcheck: непредвиденная ошибка: %s", exc, exc_info=True)
+            leaks = []
+            data["leakcheck_error"] = str(exc)
+        data["leakcheck"] = leaks
+        data.setdefault("observations", [])
+        for leak in leaks:
+            if isinstance(leak, dict):
+                service = leak.get("service") or "Hudson Rock"
+                year = leak.get("year")
+                label = f"{service}" + (f" ({year})" if year else "")
+                data["observations"].append(
+                    f"[LEAK] {label} — обнаружено в утечке/стелере Hudson Rock"
+                )
+        if leaks:
+            print(i18n.t("collect.leaks_found", count=len(leaks)))
+        elif leak_last_error():
+            print(i18n.t("collect.leakcheck_error", error=leak_last_error()))
+            data["leakcheck_error"] = leak_last_error()
+        logger.info("Leakcheck: найдено %s записей", len(leaks))
+
+    return data
+
+
+def collect_by_domain(domain: str, scan_profile: str = None) -> dict:
+    profile = config.resolve_scan_profile(scan_profile)
+    data = {"scan_profile": profile, "skipped_tools": []}
+
+    logger.info("Сбор по домену: %s (profile=%s)", domain, profile)
+
+    th = {}
+    if profile == "deep":
+        print(i18n.t("collect.theharvester", value=domain))
+        data["theharvester"] = run_theharvester(domain, limit=100)
+        th = data["theharvester"]
+
+        print(i18n.t("collect.found_emails", count=len(th.get("emails", []))))
+        print(i18n.t("collect.found_subdomains", count=len(th.get("subdomains", []))))
+        logger.info(
+            "theHarvester: emails=%s subdomains=%s ips=%s",
+            len(th.get("emails", [])), len(th.get("subdomains", [])),
+            len(th.get("ips", [])),
+        )
+
+        if th.get("error"):
+            print(i18n.t("collect.theharvester_error", error=th["error"]))
+            logger.warning("theHarvester: %s", th["error"])
+    else:
+        data["skipped_tools"].append("theharvester")
+        print(_ui(
+            f"🟡 Профиль {profile}: theHarvester пропущен.",
+            f"🟡 Profile {profile}: theHarvester skipped.",
+        ))
+
+    # Fast profile explicitly skips ThreatFox as well.
+    if profile == "fast":
+        data["skipped_tools"].append("threatfox")
+        print(_ui(
+            "🟡 Профиль fast: ThreatFox пропущен.",
+            "🟡 Profile fast: ThreatFox skipped.",
+        ))
+        return data
+
+    # --- ThreatFox: domain (+ subdomains/IPs in deep mode) ---
     iocs = [domain]
-    iocs.extend(th.get("subdomains", []))
-    iocs.extend(th.get("ips", []))
-    for host in th.get("hosts", []):
-        if isinstance(host, dict) and host.get("ip"):
-            iocs.append(host["ip"])
+    if profile == "deep":
+        iocs.extend(th.get("subdomains", []))
+        iocs.extend(th.get("ips", []))
+        for host in th.get("hosts", []):
+            if isinstance(host, dict) and host.get("ip"):
+                iocs.append(host["ip"])
 
-    # Deduplication preserving order.
     unique_iocs = list(dict.fromkeys(
         str(ioc).strip() for ioc in iocs if str(ioc or "").strip()
     ))
@@ -259,10 +500,14 @@ def normalize(data: dict, input_type: str, value: str) -> dict:
     normalized = {
         "input_type": input_type,
         "input_value": value,
+        "scan_profile": data.get("scan_profile") or config.SCAN_PROFILE,
         "nicks": [],
         "emails": [],
+        "ips": [],
         "urls": [],
         "sites": [],
+        "leaks": [],
+        "correlations": [],
         "observations": [],
         "raw_data": data,     # <-- keep everything for pivots
     }
@@ -318,6 +563,58 @@ def normalize(data: dict, input_type: str, value: str) -> dict:
                 if interesting:
                     obs += " | " + " | ".join(interesting)
             normalized["observations"].append(obs)
+
+    # --- WhatsMyName (username enumeration, different dataset from Sherlock) ---
+    wmn = data.get("wmn")
+    if wmn:
+        wmn_found = wmn.get("found") if isinstance(wmn, dict) else wmn
+        if isinstance(wmn_found, list):
+            wmn_meta = data.get("wmn_meta")
+            if not isinstance(wmn_meta, dict):
+                wmn_meta = {}
+            wmn_username = (
+                wmn.get("username") if isinstance(wmn, dict)
+                else wmn_meta.get("username")
+            )
+            _add_unique(normalized["nicks"], wmn_username)
+            for item in wmn_found:
+                if not isinstance(item, dict):
+                    continue
+
+                site = str(item.get("site") or "?").strip()
+                url = str(item.get("url") or "").strip()
+                if not url:
+                    continue
+
+                is_new_url = _url_dedup_key(url) not in {
+                    _url_dedup_key(existing) for existing in normalized["urls"]
+                }
+                _add_unique(normalized["urls"], url)
+
+                data_fields = {}
+                if item.get("category"):
+                    data_fields["category"] = str(item["category"])
+                if item.get("source"):
+                    data_fields["source"] = str(item["source"])
+
+                site_entry = {
+                    "site": site,
+                    "url": url,
+                    "reason": _ui(
+                        "профиль найден через WhatsMyName",
+                        "profile found via WhatsMyName",
+                    ),
+                }
+                if data_fields:
+                    site_entry["data"] = data_fields
+                _add_site(normalized, site_entry)
+
+                # Avoid duplicating the Sherlock/Maigret observation for the
+                # same URL — the merged site pool already contains it.
+                if is_new_url:
+                    normalized["observations"].append(
+                        f"WhatsMyName: профиль на {site} — {url}"
+                    )
 
     # --- Holehe ---
     holehe = data.get("holehe")
@@ -478,6 +775,7 @@ def normalize(data: dict, input_type: str, value: str) -> dict:
 
         # IP addresses
         for ip in th.get("ips", []):
+            _add_unique(normalized["ips"], ip)
             normalized["observations"].append(f"IP-адрес: {ip}")
 
     # --- ThreatFox ---
@@ -499,6 +797,71 @@ def normalize(data: dict, input_type: str, value: str) -> dict:
             obs += f" ({', '.join(details)})"
 
             normalized["observations"].append(obs)
+
+    # --- Hudson Rock leakcheck ---
+    leaks = data.get("leakcheck")
+    if isinstance(leaks, dict):
+        leaks = leaks.get("leaks") or leaks.get("results") or []
+    if isinstance(leaks, list):
+        for item in leaks:
+            if not isinstance(item, dict):
+                continue
+            service = str(item.get("service") or item.get("name") or "Hudson Rock")
+            year = item.get("year")
+            date = item.get("date") or ""
+            normalized["leaks"].append({
+                "service": service,
+                "year": year,
+                "date": date,
+                "source": item.get("source") or "Hudson Rock",
+            })
+            label = f"{service}" + (f" ({year})" if year else "")
+            normalized["observations"].append(
+                f"[LEAK] {label} — обнаружено в утечке/стелере Hudson Rock"
+            )
+
+    # --- EmailRep (email reputation) ---
+    emailrep = data.get("emailrep")
+    if isinstance(emailrep, dict):
+        status = str(
+            emailrep.get("reputation") or emailrep.get("status") or "unknown"
+        ).strip().lower()
+        risk_flags = [
+            str(flag) for flag in (emailrep.get("risk_flags") or []) if flag
+        ]
+        normalized["emailrep"] = {
+            "email": emailrep.get("email"),
+            "reputation": status,
+            "raw_reputation": emailrep.get("raw_reputation"),
+            "references": emailrep.get("references", 0),
+            "risk_flags": risk_flags,
+            "error": emailrep.get("error"),
+        }
+
+        if status in {"suspicious", "malicious"}:
+            details = []
+            references = emailrep.get("references", 0)
+            if references:
+                details.append(f"упоминаний: {references}")
+            if risk_flags:
+                details.append("признаки: " + ", ".join(risk_flags))
+            obs = f"⚠️ EmailRep: репутация {status}"
+            if details:
+                obs += f" ({', '.join(details)})"
+            normalized["observations"].append(obs)
+        elif status == "safe":
+            normalized["observations"].append("EmailRep: репутация safe")
+        elif emailrep.get("error"):
+            normalized["observations"].append(
+                f"EmailRep: проверка не удалась — {emailrep['error']}"
+            )
+
+    # --- YAML correlation rules (before the LLM stage) ---
+    try:
+        apply_correlation_rules(normalized)
+    except Exception as exc:
+        logger.error("Корреляция: ошибка: %s", exc, exc_info=True)
+        normalized["correlations"] = []
 
     return normalized
 
@@ -816,6 +1179,155 @@ _call_ollama = _call_llm
 
 
 # ============================================================
+# AI DORKING
+# ============================================================
+
+def _extract_dorks(result) -> list:
+    """Validates the LLM dork response and returns 0-10 unique queries."""
+    if isinstance(result, list):
+        raw = result
+    elif isinstance(result, dict):
+        raw = (
+            result.get("dorks")
+            or result.get("queries")
+            or result.get("dork")
+            or []
+        )
+    else:
+        raw = []
+
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+
+    dorks = []
+    seen = set()
+    for item in raw:
+        if isinstance(item, dict):
+            item = item.get("dork") or item.get("query") or ""
+        text = str(item or "").strip()
+        if not text:
+            continue
+        text = " ".join(text.split())[:500]
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        dorks.append(text)
+        if len(dorks) >= 10:
+            break
+    return dorks
+
+
+def generate_dorks(input_type: str, value: str) -> list:
+    """Asks the LLM for 5-10 Google Dorks for the current target."""
+    if not config.DORKS_ENABLED:
+        return []
+
+    targets = {"username": None, "email": None, "domain": None}
+    if input_type in targets:
+        targets[input_type] = value
+    else:
+        targets["username"] = value
+
+    prompt = config.build_dork_prompt(**targets)
+    user_content = (
+        f"Input type: {input_type}\n"
+        f"Value: {value}\n\n"
+        "Generate 5-10 advanced Google Dorks for this exact target. "
+        "Return only the JSON object."
+    )
+    result = _call_llm(
+        prompt,
+        user_content,
+        timeout=config.analyze_timeout(),
+        purpose="dork",
+        max_tokens=config.OLLAMA_DORK_NUM_PREDICT,
+    )
+
+    if not isinstance(result, dict) or "error" in result:
+        error = result.get("error") if isinstance(result, dict) else "empty response"
+        logger.warning("AI Dorking: LLM не сгенерировала dorks: %s", error)
+        return []
+
+    dorks = _extract_dorks(result)
+    logger.info("AI Dorking: сгенерировано %s запросов", len(dorks))
+    if not dorks:
+        logger.warning("AI Dorking: LLM вернула пустой список dorks")
+    return dorks
+
+
+def run_dork_stage(input_type: str, value: str, normalized: dict,
+                   data: dict = None) -> dict:
+    """
+    Generates dorks, runs them through DuckDuckGo, and adds the results to
+    normalized["observations"] / normalized["dorks"].
+
+    Returns a payload that is also stored in data["dorks"] and in the final
+    analysis object.
+    """
+    payload = {"queries": [], "results": [], "error": None}
+
+    if not config.DORKS_ENABLED:
+        payload["error"] = "AI Dorking отключён (DORKS_ENABLED=0)"
+        return payload
+
+    print(i18n.t("dork.generating", value=value))
+    dorks = generate_dorks(input_type, value)
+    payload["queries"] = dorks
+
+    if not dorks:
+        payload["error"] = "LLM не сгенерировала dorks"
+        logger.info("AI Dorking: этап пропущен, дорков нет")
+        if isinstance(data, dict):
+            data["dorks"] = payload
+        return payload
+
+    print(i18n.t("dork.running", count=len(dorks)))
+    results = run_dorks(dorks)
+    payload["results"] = results
+    error = dork_last_error()
+    if error:
+        payload["error"] = error
+        print(i18n.t("dork.error", error=error))
+        logger.warning("AI Dorking: %s", error)
+
+    normalized["dorks"] = results
+    normalized["dork_queries"] = dorks
+    if isinstance(data, dict):
+        data["dorks"] = payload
+
+    normalized["observations"].append(
+        "AI Dorking queries: " + " | ".join(dorks)
+    )
+    for item in results:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        title = str(item.get("title") or "").strip()
+        dork = str(item.get("dork") or "").strip()
+        obs = f"Google Dork Found: {url}"
+        if title:
+            obs += f" — {title}"
+        if dork:
+            obs += f" [dork: {dork}]"
+        normalized["observations"].append(obs[:800])
+
+    if results:
+        print(i18n.t("dork.results", count=len(results)))
+    else:
+        normalized["observations"].append(
+            f"AI Dorking: выполнено {len(dorks)} запросов, совпадений не найдено."
+        )
+    logger.info(
+        "AI Dorking: запросов=%s, результатов=%s",
+        len(dorks), len(results),
+    )
+    return payload
+
+
+# ============================================================
 # STAGES
 # ============================================================
 
@@ -827,13 +1339,22 @@ def has_usable_data(normalized: dict) -> bool:
     returned only a rate limit and the LLM would get an empty list.
     For a domain, the found emails are enough (theHarvester may not find
     subdomains, but emails are already a result).
+    For an email, a meaningful EmailRep verdict is also usable on its own.
     """
     if normalized.get("sites"):
+        return True
+    if normalized.get("dorks"):
+        return True
+    if normalized.get("leaks"):
         return True
     if normalized.get("input_type") == "domain" and (
         normalized.get("emails") or normalized.get("observations")
     ):
         return True
+    if normalized.get("input_type") == "email":
+        emailrep = normalized.get("emailrep") or {}
+        if emailrep.get("reputation") in {"suspicious", "malicious", "safe"}:
+            return True
     return False
 
 
@@ -1030,15 +1551,20 @@ def _compact_site(item: dict, max_value: int = 80) -> dict:
     """Short version of a site for the prompt (fewer tokens — faster response)."""
     data = item.get("data") if isinstance(item.get("data"), dict) else {}
     interesting_keys = (
-        "username", "fullname", "name", "bio", "created_at",
-        "follower_count", "following_count", "category", "details",
+        "username", "bio", "follower_count", "followers",
+        "following_count", "following", "posts", "post_count",
+        "posts_count", "statuses_count", "media_count",
+        "created_at", "creation_date", "has_avatar", "avatar",
+        "avatar_url", "fullname", "name", "verified", "category", "details",
     )
     short_data = {}
     for key in interesting_keys:
+        if len(short_data) >= 10:
+            break
         if key in data and data[key] not in (None, ""):
             short_data[key] = str(data[key])[:max_value]
     for key, value in data.items():
-        if len(short_data) >= 3:
+        if len(short_data) >= 10:
             break
         if key not in short_data and value not in (None, ""):
             short_data[str(key)] = str(value)[:max_value]
@@ -1152,6 +1678,335 @@ def _merge_analysis(result: dict, normalized: dict, filtered: dict) -> dict:
     analysis["input_value"] = normalized.get("input_value")
     analysis["mode"] = "ai"
     return analysis
+
+
+# ============================================================
+# AUTHENTICITY (Fake Profile Detection)
+# ============================================================
+
+def _profile_payload(item: dict) -> dict:
+    """Builds the flat profile dict passed to the CAI detector."""
+    data = item.get("data") if isinstance(item.get("data"), dict) else {}
+    payload = dict(data)
+
+    # Some tools put useful fields on the site entry itself rather than in
+    # "data". Site-level values win only when they are not empty.
+    for key in (
+        "bio", "description", "followers", "follower_count", "followers_count",
+        "following", "following_count", "friends", "friends_count",
+        "posts", "post_count", "posts_count", "statuses_count",
+        "creation_date", "created_at", "joined_at", "registered_at",
+        "avatar", "avatar_url", "has_avatar", "username", "nick",
+        "verified", "is_verified", "edges", "connections", "graph",
+        "followers_sample", "following_sample",
+    ):
+        if key in item and item[key] not in (None, ""):
+            payload[key] = item[key]
+
+    payload["site"] = _site_name(item)
+    payload["url"] = str(item.get("url") or "")
+    return payload
+
+
+def _coerce_confidence(value) -> int | None:
+    """Normalizes the LLM's confidence to an int in 0..100."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 80 if value else 20
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if isinstance(value, float) and 0.0 <= number <= 1.0:
+            number *= 100
+        return int(round(max(0.0, min(100.0, number))))
+
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    words = {
+        "high": 80, "высокая": 80, "высокий": 80,
+        "medium": 50, "средняя": 50, "средний": 50,
+        "low": 20, "низкая": 20, "низкий": 20,
+    }
+    if text in words:
+        return words[text]
+    match = re.search(r"\d+(?:[.,]\d+)?", text)
+    if not match:
+        return None
+    raw = match.group(0).replace(",", ".")
+    number = float(raw)
+    if ("." in raw or "," in raw) and 0.0 <= number <= 1.0:
+        number *= 100
+    return int(round(max(0.0, min(100.0, number))))
+
+
+def _coerce_bool(value) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in {"true", "yes", "y", "1", "да", "фейк", "fake"}:
+        return True
+    if text in {"false", "no", "n", "0", "нет", "настоящий", "real"}:
+        return False
+    return None
+
+
+def _llm_profile_entries(analysis: dict) -> list:
+    """
+    Extracts per-profile authenticity entries from the LLM response.
+
+    Accepted shapes:
+      "profiles": [{"site": ..., "authenticity": {...}}]
+      "authenticity": [{"site": ..., "is_fake": ..., "confidence": ...}]
+      "authenticity": {"GitHub": {"is_fake": ...}}
+    """
+    entries = []
+    if not isinstance(analysis, dict):
+        return entries
+
+    for key in ("profiles", "profile_authenticity", "authenticity"):
+        raw = analysis.get(key)
+        if isinstance(raw, list):
+            entries.extend(item for item in raw if isinstance(item, dict))
+        elif isinstance(raw, dict):
+            if any(k in raw for k in ("is_fake", "confidence", "reasons")):
+                entries.append(raw)
+            else:
+                for site, value in raw.items():
+                    if isinstance(value, dict):
+                        entry = dict(value)
+                        entry.setdefault("site", site)
+                        entries.append(entry)
+
+    normalized = []
+    for entry in entries:
+        auth = entry.get("authenticity")
+        if not isinstance(auth, dict):
+            auth = entry
+
+        site = (
+            entry.get("site") or entry.get("name") or entry.get("url")
+            or auth.get("site")
+        )
+        url = entry.get("url") or auth.get("url") or ""
+        if not site and not url:
+            continue
+
+        confidence = _coerce_confidence(
+            auth.get(
+                "confidence",
+                auth.get(
+                    "score",
+                    auth.get("authenticity_score", entry.get("confidence")),
+                ),
+            )
+        )
+        is_fake = _coerce_bool(
+            auth.get("is_fake", auth.get("fake", entry.get("is_fake")))
+        )
+        if confidence is None and is_fake is None:
+            continue
+        if confidence is None:
+            confidence = 80 if is_fake else 0
+        if is_fake is None:
+            is_fake = confidence >= FAKE_CONFIDENCE_THRESHOLD
+
+        reasons = auth.get("reasons", entry.get("reasons")) or []
+        if isinstance(reasons, str):
+            reasons = [reasons]
+        reasons = [str(reason)[:300] for reason in reasons if str(reason).strip()]
+
+        normalized.append({
+            "site": str(site or url),
+            "url": str(url),
+            "is_fake": bool(is_fake),
+            "confidence": int(confidence),
+            "reasons": reasons,
+            "source": "llm",
+        })
+
+    return normalized
+
+
+def _combine_authenticity(detector: dict, llm: dict) -> dict:
+    """Merges the deterministic detector and the LLM verdict."""
+    if not detector and not llm:
+        return {"is_fake": False, "confidence": 0, "reasons": [], "source": "none"}
+    if not detector:
+        result = dict(llm)
+        result["source"] = "llm"
+        return result
+    if not llm:
+        result = dict(detector)
+        result["source"] = "detector"
+        return result
+
+    det_confidence = int(detector.get("confidence") or 0)
+    llm_confidence = int(llm.get("confidence") or 0)
+    merged_confidence = int(round(det_confidence * 0.6 + llm_confidence * 0.4))
+    # When the LLM produced a per-profile verdict, its score is the
+    # "authenticity_score" requested by the report format. The detector's
+    # score is kept alongside it for transparency.
+    confidence = llm_confidence
+    reasons = list(detector.get("reasons") or [])
+    reasons.extend(
+        f"LLM: {reason}" for reason in (llm.get("reasons") or [])
+    )
+    is_fake = bool(
+        detector.get("is_fake")
+        or llm.get("is_fake")
+        or merged_confidence >= FAKE_CONFIDENCE_THRESHOLD
+    )
+    return {
+        "is_fake": is_fake,
+        "confidence": max(0, min(100, confidence)),
+        "reasons": list(dict.fromkeys(reasons)),
+        "source": "detector+llm",
+        "detector_confidence": det_confidence,
+        "llm_confidence": llm_confidence,
+        "merged_confidence": max(0, min(100, merged_confidence)),
+    }
+
+
+def attach_authenticity(filtered: dict, lang: str = None) -> dict:
+    """
+    Computes the CAI score for every kept profile (deterministic part).
+
+    Idempotent: profiles that already carry an authenticity dict are skipped.
+    """
+    if not isinstance(filtered, dict):
+        return filtered
+    lang = lang or i18n.current_lang()
+
+    for item in filtered.get("kept") or []:
+        if not isinstance(item, dict):
+            continue
+        existing = item.get("authenticity")
+        if isinstance(existing, dict) and "confidence" in existing:
+            continue
+        result = analyze_profile_authenticity(_profile_payload(item), lang=lang)
+        item["authenticity"] = result
+        item["authenticity_score"] = result["confidence"]
+        item["is_fake"] = result["is_fake"]
+
+    return filtered
+
+
+def finalize_authenticity(analysis: dict, filtered: dict,
+                          lang: str = None) -> dict:
+    """
+    Attaches detector scores and merges LLM per-profile verdicts.
+
+    The final report gets:
+      • filtered.kept[i].authenticity        — merged verdict
+      • filtered.kept[i].authenticity_score  — int 0..100
+      • filtered.kept[i].is_fake             — bool
+      • analysis.profiles[]                  — flat summary for consumers
+    """
+    attach_authenticity(filtered, lang)
+
+    if not isinstance(analysis, dict):
+        return analysis
+
+    llm_entries = _llm_profile_entries(analysis)
+
+    # Remove the raw LLM containers: below we replace them with a normalized,
+    # merged list that also includes the detector's score.
+    for key in ("profiles", "profile_authenticity", "authenticity"):
+        analysis.pop(key, None)
+
+    by_site = {}
+    by_url = {}
+    for entry in llm_entries:
+        site_key = str(entry.get("site") or "").strip().lower()
+        url_key = str(entry.get("url") or "").strip().lower()
+        if site_key:
+            by_site[site_key] = entry
+        if url_key:
+            by_url[url_key] = entry
+
+    profiles = []
+    used_entries = set()
+
+    for item in (filtered.get("kept") or []) if isinstance(filtered, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        site_key = _site_name(item).lower()
+        url_key = str(item.get("url") or "").strip().lower()
+        llm = by_site.get(site_key) or by_url.get(url_key)
+        if llm is not None:
+            used_entries.add(id(llm))
+
+        detector = item.get("authenticity")
+        if not isinstance(detector, dict):
+            detector = {}
+        combined = _combine_authenticity(detector, llm)
+
+        item["authenticity"] = combined
+        item["authenticity_score"] = combined["confidence"]
+        item["is_fake"] = combined["is_fake"]
+        if detector and llm:
+            item["authenticity_detector"] = detector
+        if llm:
+            item["authenticity_llm"] = llm
+
+        profiles.append({
+            "site": _site_name(item),
+            "url": str(item.get("url") or ""),
+            "is_fake": combined["is_fake"],
+            "confidence": combined["confidence"],
+            "authenticity_score": combined["confidence"],
+            "reasons": list(combined.get("reasons") or []),
+            "source": combined.get("source", "detector"),
+        })
+
+    # LLM may have assessed a profile that is not in kept (rare, but do not
+    # silently lose the verdict).
+    for entry in llm_entries:
+        if id(entry) in used_entries:
+            continue
+        profiles.append({
+            "site": entry.get("site"),
+            "url": entry.get("url"),
+            "is_fake": entry.get("is_fake"),
+            "confidence": entry.get("confidence"),
+            "authenticity_score": entry.get("confidence"),
+            "reasons": list(entry.get("reasons") or []),
+            "source": "llm",
+        })
+
+    analysis["profiles"] = profiles
+    analysis["authenticity_threshold"] = FAKE_CONFIDENCE_THRESHOLD
+    return analysis
+
+
+def _is_flagged_profile(item: dict) -> bool:
+    """True when the profile should show the red "possible fake" badge."""
+    if not isinstance(item, dict):
+        return False
+    auth = item.get("authenticity")
+    if not isinstance(auth, dict):
+        auth = {}
+    confidence = item.get("authenticity_score", auth.get("confidence"))
+    try:
+        confidence = float(confidence)
+    except (TypeError, ValueError):
+        confidence = None
+    return bool(
+        item.get("is_fake")
+        or auth.get("is_fake")
+        or (confidence is not None and confidence > FAKE_CONFIDENCE_THRESHOLD)
+    )
+
+
+def _fake_badge() -> str:
+    return (
+        f"{_BOLD}{_RED}⚠️ "
+        f"{_ui('Возможен фейк', 'Possible fake')}"
+        f"{_RESET}"
+    )
 
 
 def filter_sites(normalized: dict) -> dict:
@@ -1381,6 +2236,16 @@ def analyze_filtered(normalized: dict, filtered: dict) -> dict:
             normalized.get("emails") or normalized.get("observations")
         ):
             kept = []
+        elif normalized.get("input_type") == "email" and normalized.get("emailrep"):
+            # EmailRep can produce a meaningful verdict even when Holehe
+            # found no registered accounts.
+            kept = []
+        elif normalized.get("dorks"):
+            # AI Dorking can find public pages even when the collectors did not.
+            kept = []
+        elif normalized.get("leaks"):
+            # Leakcheck can be the only usable signal in passive mode.
+            kept = []
         else:
             return {"error": "No data left after filtering"}
 
@@ -1393,12 +2258,21 @@ def analyze_filtered(normalized: dict, filtered: dict) -> dict:
         _site_name(item).lower() for item in kept if _site_name(item)
     }
     observations = []
+    priority_observations = []
+    other_observations = []
     for line in normalized.get("observations") or []:
         text = str(line)
         low = text.lower()
-        if low.startswith("⚠️") or any(name in low for name in kept_names):
-            observations.append(text[:120])
-        if len(observations) >= min(8, config.MAX_OBSERVATIONS):
+        if low.startswith(("⚠️", "google dork", "ai dorking", "[leak]", "[correlation]")):
+            priority_observations.append(text[:500])
+        elif any(name in low for name in kept_names):
+            other_observations.append(text[:120])
+
+    # Dork/ThreatFox warnings must survive the observation cap: they are the
+    # strongest new signals produced outside the normal site list.
+    for text in priority_observations + other_observations:
+        observations.append(text)
+        if len(observations) >= min(15, config.MAX_OBSERVATIONS):
             break
 
     clean_input = {
@@ -1406,6 +2280,16 @@ def analyze_filtered(normalized: dict, filtered: dict) -> dict:
         "input_value": normalized.get("input_value"),
         "nicks": (normalized.get("nicks") or [])[:20],
         "emails": (normalized.get("emails") or [])[:20],
+        "dork_queries": (
+            normalized.get("dork_queries")
+            if isinstance(normalized.get("dork_queries"), list) else []
+        )[:10],
+        "dork_results": (
+            normalized.get("dorks")
+            if isinstance(normalized.get("dorks"), list) else []
+        )[:10],
+        "leaks": (normalized.get("leaks") or [])[:20],
+        "correlations": (normalized.get("correlations") or [])[:20],
         "observations": observations,
         "kept_sites": compact_kept,
     }
@@ -1530,7 +2414,8 @@ def _ask_yes_no(prompt: str) -> bool:
 
 
 def run_recursive_pivot(analysis: dict, depth: int, parent_report: str,
-                        visited: set) -> None:
+                        visited: set, use_dorks: bool = False,
+                        scan_profile: str = None) -> None:
     """
     After the report, offers to continue the investigation along the found entities.
 
@@ -1566,18 +2451,23 @@ def run_recursive_pivot(analysis: dict, depth: int, parent_report: str,
         visited.add(key)
 
         print(f"\n{i18n.t('pivot.running', type=item['type'], value=item['value'])}")
-        result = run_cycle(
-            item["type"],
-            item["value"],
-            parent_report=parent_report,
-            depth=depth + 1,
-        )
+        cycle_kwargs = {
+            "parent_report": parent_report,
+            "depth": depth + 1,
+        }
+        if use_dorks:
+            cycle_kwargs["use_dorks"] = True
+        if scan_profile:
+            cycle_kwargs["scan_profile"] = scan_profile
+        result = run_cycle(item["type"], item["value"], **cycle_kwargs)
         if result:
             run_recursive_pivot(
                 result["analysis"],
                 depth + 1,
                 result["path"],
                 visited,
+                use_dorks=use_dorks,
+                scan_profile=scan_profile,
             )
 
 
@@ -1631,6 +2521,12 @@ def print_filter_report(filtered: dict):
                 site = item.get("site", "?")
                 url = item.get("url", "")
                 print(f"   • [{weight}] {site}: {url}")
+                if _is_flagged_profile(item):
+                    auth = item.get("authenticity") if isinstance(item.get("authenticity"), dict) else {}
+                    confidence = item.get("authenticity_score", auth.get("confidence"))
+                    print(f"     {_fake_badge()}  ({confidence}%)")
+                    for reason in (auth.get("reasons") or [])[:3]:
+                        print(f"       · {_to_text(reason)[:160]}")
                 # Show metadata if present
                 if item.get("data"):
                     for k, v in list(item["data"].items())[:3]:
@@ -1722,6 +2618,37 @@ def print_analysis_report(analysis: dict, report_path: str):
         for u in uncertainties:
             print(f"   • {_to_text(u)}")
 
+    profiles = analysis.get("profiles")
+    if isinstance(profiles, list):
+        flagged = [item for item in profiles if _is_flagged_profile(item)]
+        if flagged:
+            print(f"\n{_ui('⚠️ Профили с признаками фейка:', '⚠️ Profiles with fake signals:')}")
+            for item in flagged[:10]:
+                site = _to_text(item.get("site") or item.get("url") or "?")
+                confidence = item.get("confidence", item.get("authenticity_score", "?"))
+                print(f"   • {site} — {_fake_badge()} ({confidence}%)")
+                for reason in (item.get("reasons") or [])[:3]:
+                    print(f"     · {_to_text(reason)[:160]}")
+
+    dorks = analysis.get("dorks")
+    if isinstance(dorks, dict):
+        queries = dorks.get("queries") or []
+        hits = dorks.get("results") or []
+        if queries or hits or dorks.get("error"):
+            print(f"\n{_ui('🔎 AI Dorking:', '🔎 AI Dorking:')}")
+            for query in queries[:10]:
+                print(f"   • {_to_text(query)[:200]}")
+            for item in hits[:5]:
+                if not isinstance(item, dict):
+                    continue
+                title = _to_text(item.get("title") or "")[:100]
+                url = _to_text(item.get("url") or "")
+                print(f"     → {url}")
+                if title:
+                    print(f"       {title}")
+            if dorks.get("error"):
+                print(f"   [!] {_to_text(dorks['error'])[:300]}")
+
     tree = analysis.get("tree")
     if isinstance(tree, dict) and tree:
         print(f"\n{i18n.t('report.tree')}")
@@ -1773,7 +2700,8 @@ def save_report(value: str, data: dict, filtered: dict, analysis: dict,
 # ============================================================
 
 def run_cycle(input_type: str, value: str, parent_report: str = None,
-              depth: int = 0) -> dict | None:
+              depth: int = 0, use_dorks: bool = False,
+              scan_profile: str = None) -> dict | None:
     """
     Full cycle: collection → normalization → filtering → analysis → saving.
 
@@ -1785,11 +2713,14 @@ def run_cycle(input_type: str, value: str, parent_report: str = None,
     if there is no data / an error occurred.
     """
     use_ai = bool(config.USE_AI)
+    profile = config.resolve_scan_profile(scan_profile)
     started = time.perf_counter()
 
     logger.info(
-        "Старт расследования: type=%s value=%s depth=%s use_ai=%s provider=%s model=%s",
-        input_type, value, depth, use_ai, config.LLM_PROVIDER, config.active_model(),
+        "Старт расследования: type=%s value=%s depth=%s use_ai=%s use_dorks=%s "
+        "profile=%s provider=%s model=%s",
+        input_type, value, depth, use_ai, use_dorks, profile,
+        config.LLM_PROVIDER, config.active_model(),
     )
 
     if depth > 0:
@@ -1798,12 +2729,15 @@ def run_cycle(input_type: str, value: str, parent_report: str = None,
         print("=" * 60)
 
     try:
+        collector_kwargs = (
+            {} if profile == config.SCAN_PROFILE else {"scan_profile": profile}
+        )
         if input_type == "username":
-            data = collect_by_username(value)
+            data = collect_by_username(value, **collector_kwargs)
         elif input_type == "email":
-            data = collect_by_email(value)
+            data = collect_by_email(value, **collector_kwargs)
         elif input_type == "domain":
-            data = collect_by_domain(value)
+            data = collect_by_domain(value, **collector_kwargs)
         else:
             print(i18n.t("menu.invalid"))
             logger.warning("Неверный тип входа: %s", input_type)
@@ -1821,13 +2755,29 @@ def run_cycle(input_type: str, value: str, parent_report: str = None,
         logger.error("Ошибка нормализации: %s", exc, exc_info=True)
         return None
 
+    data["correlations"] = normalized.get("correlations") or []
+    data["leaks"] = normalized.get("leaks") or []
     logger.info(
-        "Нормализация: sites=%s nicks=%s emails=%s observations=%s",
+        "Нормализация: sites=%s nicks=%s emails=%s ips=%s leaks=%s "
+        "correlations=%s observations=%s",
         len(normalized.get("sites") or []),
         len(normalized.get("nicks") or []),
         len(normalized.get("emails") or []),
+        len(normalized.get("ips") or []),
+        len(normalized.get("leaks") or []),
+        len(normalized.get("correlations") or []),
         len(normalized.get("observations") or []),
     )
+
+    # --- AI Dorking (after collection, before filtering/analysis) ---
+    dork_payload = None
+    if use_dorks and not use_ai:
+        print(_ui(
+            "⚠️ AI Dorking требует AI-режим; этап пропущен.",
+            "⚠️ AI Dorking requires AI mode; stage skipped.",
+        ))
+    elif use_dorks:
+        dork_payload = run_dork_stage(input_type, value, normalized, data)
 
     # --- Protection against "No data left after filtering" ---
     if not has_usable_data(normalized):
@@ -1865,6 +2815,7 @@ def run_cycle(input_type: str, value: str, parent_report: str = None,
                 ),
             )
         else:
+            attach_authenticity(filtered)
             print_filter_report(filtered)
             print(f"\n{i18n.t('step.analyze')}")
             try:
@@ -1897,6 +2848,7 @@ def run_cycle(input_type: str, value: str, parent_report: str = None,
     else:
         print(f"\n{i18n.t('mode.raw')}")
         filtered = raw_filtered(normalized)
+        attach_authenticity(filtered)
         analysis = raw_analysis(normalized, filtered)
         print_filter_report(filtered)
 
@@ -1906,6 +2858,12 @@ def run_cycle(input_type: str, value: str, parent_report: str = None,
         analysis.setdefault("mode", "ai" if ai_used else "raw")
         if fallback_reason:
             analysis.setdefault("notice", fallback_reason)
+        if dork_payload is not None:
+            analysis["dorks"] = dork_payload
+        analysis.setdefault("scan_profile", profile)
+        analysis["rule_correlations"] = normalized.get("correlations") or []
+        analysis["leaks"] = normalized.get("leaks") or []
+        finalize_authenticity(analysis, filtered)
 
     path = save_report(
         value,
@@ -1944,6 +2902,160 @@ def _no_ai_arg() -> bool:
     return bool(args.no_ai)
 
 
+def _dorks_arg() -> bool:
+    """Reads --dorks without interfering with i18n.parse_lang_arg()."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--dorks", action="store_true")
+    args, _ = parser.parse_known_args()
+    return bool(args.dorks)
+
+
+def _profile_arg() -> str | None:
+    """Reads --profile fast|deep|passive without affecting other parsers."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--profile",
+        choices=list(config.SCAN_PROFILES),
+        default=None,
+    )
+    args, _ = parser.parse_known_args()
+    return args.profile
+
+
+def _batch_args():
+    """Reads --batch FILE and optional --type without affecting other args."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--batch", metavar="FILE")
+    parser.add_argument(
+        "--type",
+        dest="batch_type",
+        choices=["auto", "username", "email", "domain"],
+        default="auto",
+    )
+    args, _ = parser.parse_known_args()
+    return args
+
+
+def _read_batch_lines(path: str) -> list:
+    """Reads non-empty, non-comment lines with a few common encodings."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+
+    if len(data) > int(config.BATCH_MAX_BYTES):
+        raise ValueError(
+            f"Файл слишком большой: {len(data)} байт "
+            f"(лимит {config.BATCH_MAX_BYTES})"
+        )
+
+    text = None
+    for encoding in ("utf-8-sig", "utf-8", "cp1251", "latin-1"):
+        try:
+            text = data.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("Не удалось прочитать файл как текст")
+
+    lines = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        lines.append(line)
+    return lines
+
+
+def run_batch(file_path: str, forced_type: str = "auto",
+              use_dorks: bool = False, scan_profile: str = None) -> dict:
+    """
+    Processes a text file line by line with automatic type detection.
+
+    Returns a small summary dict (also useful for tests).
+    """
+    summary = {
+        "total": 0,
+        "processed": 0,
+        "skipped": 0,
+        "errors": 0,
+        "results": [],
+    }
+
+    try:
+        lines = _read_batch_lines(file_path)
+    except (OSError, ValueError) as exc:
+        print(i18n.t("batch.read_error", path=file_path, error=exc))
+        logger.error("Batch: %s", exc)
+        return summary
+
+    max_lines = max(0, int(config.BATCH_MAX_LINES))
+    if max_lines and len(lines) > max_lines:
+        print(i18n.t("batch.limit", count=max_lines))
+        lines = lines[:max_lines]
+
+    summary["total"] = len(lines)
+    if not lines:
+        print(i18n.t("batch.empty"))
+        return summary
+
+    print(i18n.t("batch.header", path=file_path, count=len(lines)))
+    for index, line in enumerate(lines, start=1):
+        if forced_type == "auto":
+            detected_type, value = normalize_input(line)
+        else:
+            detected_type = forced_type
+            value = clean_value(line, forced_type)
+
+        print(i18n.t(
+            "batch.detected",
+            index=index,
+            total=len(lines),
+            value=line,
+            type=detected_type,
+        ))
+
+        if detected_type == "unknown" or not value:
+            print(i18n.t(
+                "batch.unknown",
+                index=index,
+                total=len(lines),
+                value=line,
+            ))
+            summary["skipped"] += 1
+            continue
+
+        try:
+            cycle_kwargs = {"depth": 0, "use_dorks": use_dorks}
+            if scan_profile:
+                cycle_kwargs["scan_profile"] = scan_profile
+            result = run_cycle(detected_type, value, **cycle_kwargs)
+        except Exception as exc:
+            logger.error("Batch: ошибка для %s: %s", value, exc, exc_info=True)
+            print(i18n.t("batch.item_error", value=value, error=exc))
+            summary["errors"] += 1
+            continue
+
+        if result:
+            summary["processed"] += 1
+            summary["results"].append({
+                "input": line,
+                "value": value,
+                "type": detected_type,
+                "report_path": result.get("path"),
+            })
+        else:
+            summary["skipped"] += 1
+            print(i18n.t("batch.no_data", value=value))
+
+    print(i18n.t(
+        "batch.done",
+        processed=summary["processed"],
+        skipped=summary["skipped"],
+        errors=summary["errors"],
+    ))
+    return summary
+
+
 def main():
     # 0. Clean start: clear everything that was in the terminal before Skyfall.
     clear_console()
@@ -1958,11 +3070,15 @@ def main():
     provider = config.active_provider()
     model = config.active_model()
     ai_enabled = bool(config.USE_AI)
+    scan_profile = config.resolve_scan_profile(_profile_arg())
 
     # 2. Banner
     print_banner(version="0.3.0")
     print(f"{'=' * 60}")
-    print(f"Model: {model}  |  Provider: {provider}  |  Lang: {i18n.current_lang()}")
+    print(
+        f"Model: {model}  |  Provider: {provider}  |  "
+        f"Lang: {i18n.current_lang()}  |  Profile: {scan_profile}"
+    )
     raw_label = "Raw Mode (no AI)" if i18n.current_lang() == "en" else "Raw Mode (без AI)"
     print(f"Mode: {'AI' if ai_enabled else raw_label}")
     print(f"{'=' * 60}")
@@ -1978,6 +3094,18 @@ def main():
             print(f"Logs: {path}")
     except Exception:
         pass
+
+    # 2.1. Batch mode
+    batch_args = _batch_args()
+    if batch_args.batch:
+        dorks_enabled = bool(_dorks_arg() and config.DORKS_ENABLED)
+        run_batch(
+            batch_args.batch,
+            forced_type=batch_args.batch_type,
+            use_dorks=dorks_enabled,
+            scan_profile=scan_profile,
+        )
+        return
 
     # 3. Menu
     print(f"\n{i18n.t('menu.title')}")
@@ -2009,7 +3137,12 @@ def main():
         return
 
     # 4. First cycle
-    result = run_cycle(input_type, value, parent_report=None, depth=0)
+    dorks_enabled = bool(_dorks_arg() and config.DORKS_ENABLED)
+    result = run_cycle(
+        input_type, value, parent_report=None, depth=0,
+        use_dorks=dorks_enabled,
+        scan_profile=scan_profile,
+    )
     if not result:
         return
 
@@ -2020,6 +3153,8 @@ def main():
         depth=0,
         parent_report=result["path"],
         visited=visited,
+        use_dorks=dorks_enabled,
+        scan_profile=scan_profile,
     )
 
 
